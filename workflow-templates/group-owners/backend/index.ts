@@ -2,12 +2,15 @@ import { normalizeGroupOwnersParameters, WorkflowContext } from './types';
 import {
   addChildGroupAction,
   addUserToOwnedGroupAction,
+  cancelGroupInviteAction,
   createChildGroupAction,
   getOwnedGroupDetailsAction,
+  listMyInvitesAction,
   listOwnedGroupsAction,
   removeChildGroupAction,
   removeUserFromOwnedGroupAction,
   resolveGroupOwnersContext,
+  respondToInviteAction,
   updateOwnedGroupOwnerAction
 } from './actions/groups';
 
@@ -42,6 +45,15 @@ export const handler = async (
   }
   if (action === 'create_child_group') {
     return await createChildGroupAction(context, params, ownedContext, payload);
+  }
+  if (action === 'cancel_group_invite') {
+    return await cancelGroupInviteAction(context, params, ownedContext, payload);
+  }
+  if (action === 'list_my_invites') {
+    return await listMyInvitesAction(context, params);
+  }
+  if (action === 'respond_to_invite') {
+    return await respondToInviteAction(context, params, payload);
   }
 
   throw new Error(`Unknown or unsupported action "${action}" for group-owners workflow.`);

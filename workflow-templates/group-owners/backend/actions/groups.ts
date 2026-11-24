@@ -5,6 +5,14 @@ import {
   resolveOwnedGroupHierarchy
 } from '../../../../group_ownership';
 import {
+  ensureInviteAttribute,
+  findInviteAttribute,
+  parseGroupInvites,
+  pruneExpiredInvitesBounded,
+  resolveScopeGroupUsageByGroupId,
+  writeGroupInvitesValue
+} from '../invites';
+import {
   NormalizedGroupOwnersParameters,
   ResolvedGroupOwnersContext,
   WorkflowContext
@@ -49,10 +57,20 @@ export async function listOwnedGroupsAction(
     subgroups: (node.subgroups || []).map(enrichNode)
   });
 
+  const pendingInvitesCount = await countPendingInvitesForUser(
+    context.sdk,
+    context.userId,
+    params
+  );
+
   return {
     ownership_attribute_name: ownedContext.ownershipAttributeName,
     attribute_exists: ownedContext.attributeExists,
     include_subgroups: ownedContext.includeSubgroups,
+    invitee_approval: params.invitee_approval,
+    invite_attribute_name: params.invite_attribute_name,
+    invite_expiration_hours: params.invite_expiration_hours,
+    pending_invites_count: pendingInvitesCount,
     capabilities: params,
     direct_owned_count: ownedContext.directOwnedGroupIds.length,
     total_manageable_count: ownedContext.allManageableGroupIdsSet.size,
@@ -129,6 +147,9 @@ export async function getOwnedGroupDetailsAction(
   const latestOwnRecord = ownershipData.ownershipByGroupId.get(groupId);
   const owners = latestOwnRecord ? latestOwnRecord.owners : node.owners;
 
+  const userById = new Map<string, any>(eligibleUsers.map((u: any) => [u.id, u]));
+  const pendingInvites = await fetchPendingInvitesForGroup(sdk, groupId, params, userById);
+
   return {
     group: {
       id: node.id,
@@ -140,6 +161,7 @@ export async function getOwnedGroupDetailsAction(
       owner_count: owners.length
     },
     members: currentMembers,
+    pending_invites: pendingInvites,
     subgroups: currentSubgroups.map((sg) => ({
       id: sg.id,
       name: sg.name,
@@ -170,12 +192,230 @@ export async function addUserToOwnedGroupAction(
   assertGroupIsManageable(groupId, ownedContext);
   assertUserAllowedByLimitation(targetUserId, ownedContext);
 
-  await context.sdk.ok(context.sdk.add_group_user(groupId, { user_id: targetUserId }));
+  if (params.invitee_approval === 'auto') {
+    await context.sdk.ok(context.sdk.add_group_user(groupId, { user_id: targetUserId }));
+    return {
+      success: true,
+      pending_invite: false,
+      group_id: groupId,
+      user_id: targetUserId,
+      message: `Added user ${targetUserId} to group ${groupId}.`
+    };
+  }
+
+  const nowMs = Date.now();
+  const expirationMs = params.invite_expiration_hours * 60 * 60 * 1000;
+  const inviteAttr = await ensureInviteAttribute(context.sdk, params.invite_attribute_name);
+  const groupValues = await context.sdk.ok(context.sdk.all_user_attribute_group_values(inviteAttr.id));
+
+  // Prune up to 10 groups with expired invites before writing a new invite
+  const valueByGroupId = await pruneExpiredInvitesBounded(
+    context.sdk,
+    String(inviteAttr.id),
+    groupValues || [],
+    nowMs,
+    expirationMs,
+    10
+  );
+
+  const currentRaw = valueByGroupId.get(groupId) || '';
+  const { active } = parseGroupInvites(currentRaw, nowMs, expirationMs);
+  const expiresAtMs = nowMs + expirationMs;
+  const nextInvites = active
+    .filter((inv) => inv.userId !== targetUserId)
+    .concat([{ userId: targetUserId, invitedAtMs: nowMs, expiresAtMs }]);
+
+  await writeGroupInvitesValue(context.sdk, groupId, String(inviteAttr.id), nextInvites);
+
+  return {
+    success: true,
+    pending_invite: true,
+    group_id: groupId,
+    user_id: targetUserId,
+    expires_at: new Date(expiresAtMs).toISOString(),
+    invite_subroute: 'invites',
+    message: `Sent group membership invite to user ${targetUserId} for group ${groupId}. Share the Pending Invites page so they can approve it.`
+  };
+}
+
+export async function cancelGroupInviteAction(
+  context: WorkflowContext,
+  params: NormalizedGroupOwnersParameters,
+  ownedContext: ResolvedGroupOwnersContext,
+  payload: any
+): Promise<any> {
+  if (!params.memberships.allow_add_users) {
+    throw new Error('403 Forbidden: Managing group invites is not permitted for this workflow.');
+  }
+
+  const groupId = String(payload?.group_id || '').trim();
+  const targetUserId = String(payload?.user_id || '').trim();
+  assertGroupIsManageable(groupId, ownedContext);
+  if (!targetUserId) {
+    throw new Error('400 Bad Request: user_id is required.');
+  }
+
+  const inviteAttr = await findInviteAttribute(context.sdk, params.invite_attribute_name);
+  if (!inviteAttr) {
+    return { success: true, group_id: groupId, user_id: targetUserId, message: 'No pending invite found.' };
+  }
+
+  const nowMs = Date.now();
+  const expirationMs = params.invite_expiration_hours * 60 * 60 * 1000;
+  const groupValues = await context.sdk.ok(context.sdk.all_user_attribute_group_values(inviteAttr.id));
+  const entry = (groupValues || []).find((gv: any) => String(gv?.group_id || '').trim() === groupId);
+  const { active } = parseGroupInvites(entry?.value || '', nowMs, expirationMs);
+  const nextInvites = active.filter((inv) => inv.userId !== targetUserId);
+  await writeGroupInvitesValue(context.sdk, groupId, String(inviteAttr.id), nextInvites);
+
   return {
     success: true,
     group_id: groupId,
     user_id: targetUserId,
-    message: `Added user ${targetUserId} to group ${groupId}.`
+    message: `Cancelled pending invite for user ${targetUserId} on group ${groupId}.`
+  };
+}
+
+export async function listMyInvitesAction(
+  context: WorkflowContext,
+  params: NormalizedGroupOwnersParameters
+): Promise<any> {
+  const sdk = context.sdk;
+  const userId = String(context.userId || '').trim();
+  if (params.invitee_approval !== 'direct') {
+    return {
+      invites: [],
+      invitee_approval: params.invitee_approval
+    };
+  }
+
+  const inviteAttr = await findInviteAttribute(sdk, params.invite_attribute_name);
+  if (!inviteAttr) {
+    return {
+      invites: [],
+      invitee_approval: params.invitee_approval
+    };
+  }
+
+  const nowMs = Date.now();
+  const expirationMs = params.invite_expiration_hours * 60 * 60 * 1000;
+  const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(inviteAttr.id));
+
+  const matchingEntries: Array<{ groupId: string; invitedAtMs: number; expiresAtMs: number }> = [];
+  for (const gv of groupValues || []) {
+    const gid = String(gv?.group_id || '').trim();
+    if (!gid) continue;
+    const { active } = parseGroupInvites(gv?.value || '', nowMs, expirationMs);
+    const mine = active.find((inv) => inv.userId === userId);
+    if (mine) {
+      matchingEntries.push({
+        groupId: gid,
+        invitedAtMs: mine.invitedAtMs,
+        expiresAtMs: mine.expiresAtMs
+      });
+    }
+  }
+
+  if (matchingEntries.length === 0) {
+    return {
+      invites: [],
+      invitee_approval: params.invitee_approval
+    };
+  }
+
+  const [allGroups, rolesMap, hierarchyItems, scopeUsageByGroupId] = await Promise.all([
+    typeof sdk.all_groups === 'function'
+      ? sdk.ok(sdk.all_groups({ fields: 'id,name' }))
+      : Promise.resolve([]),
+    fetchRolesNameMap(sdk),
+    typeof sdk.search_groups_with_hierarchy === 'function'
+      ? sdk.ok(sdk.search_groups_with_hierarchy({ fields: 'id,name,role_ids' })).catch(() => [])
+      : Promise.resolve([]),
+    resolveScopeGroupUsageByGroupId(sdk, (context as any).instanceHost)
+  ]);
+
+  const groupNameById = new Map<string, string>();
+  for (const g of allGroups || []) {
+    groupNameById.set(String(g.id), g.name || `Group ${g.id}`);
+  }
+  const roleIdsByGroupId = new Map<string, string[]>();
+  for (const h of hierarchyItems || []) {
+    const hid = String(h?.id || '').trim();
+    if (hid && Array.isArray(h.role_ids)) {
+      roleIdsByGroupId.set(hid, h.role_ids.map((rid: any) => String(rid)));
+    }
+  }
+
+  const invites = matchingEntries.map((entry) => {
+    const roleIds = roleIdsByGroupId.get(entry.groupId) || [];
+    return {
+      group_id: entry.groupId,
+      group_name: groupNameById.get(entry.groupId) || `Group ${entry.groupId}`,
+      invited_at: new Date(entry.invitedAtMs).toISOString(),
+      expires_at: new Date(entry.expiresAtMs).toISOString(),
+      roles: roleIds.map((rid) => ({
+        id: rid,
+        name: rolesMap.get(rid) || `Role ${rid}`
+      })),
+      scope_usage: scopeUsageByGroupId.get(entry.groupId) || []
+    };
+  });
+
+  return {
+    invites,
+    invitee_approval: params.invitee_approval
+  };
+}
+
+export async function respondToInviteAction(
+  context: WorkflowContext,
+  params: NormalizedGroupOwnersParameters,
+  payload: any
+): Promise<any> {
+  if (params.invitee_approval !== 'direct') {
+    throw new Error('400 Bad Request: Invitee approval is not enabled for this workflow.');
+  }
+
+  const groupId = String(payload?.group_id || '').trim();
+  const decision = String(payload?.decision || '').trim().toLowerCase();
+  if (!groupId) {
+    throw new Error('400 Bad Request: group_id is required.');
+  }
+  if (decision !== 'accept' && decision !== 'decline') {
+    throw new Error('400 Bad Request: decision must be "accept" or "decline".');
+  }
+
+  const userId = String(context.userId || '').trim();
+  const inviteAttr = await findInviteAttribute(context.sdk, params.invite_attribute_name);
+  if (!inviteAttr) {
+    throw new Error('404 Not Found: No pending invite found for this group.');
+  }
+
+  const nowMs = Date.now();
+  const expirationMs = params.invite_expiration_hours * 60 * 60 * 1000;
+  const groupValues = await context.sdk.ok(context.sdk.all_user_attribute_group_values(inviteAttr.id));
+  const entry = (groupValues || []).find((gv: any) => String(gv?.group_id || '').trim() === groupId);
+  const { active } = parseGroupInvites(entry?.value || '', nowMs, expirationMs);
+  const myInvite = active.find((inv) => inv.userId === userId);
+  if (!myInvite) {
+    throw new Error('404 Not Found: No active (non-expired) invite found for this user and group.');
+  }
+
+  if (decision === 'accept') {
+    await context.sdk.ok(context.sdk.add_group_user(groupId, { user_id: userId }));
+  }
+
+  const remaining = active.filter((inv) => inv.userId !== userId);
+  await writeGroupInvitesValue(context.sdk, groupId, String(inviteAttr.id), remaining);
+
+  return {
+    success: true,
+    group_id: groupId,
+    decision,
+    message:
+      decision === 'accept'
+        ? `Accepted invite and joined group ${groupId}.`
+        : `Declined invite for group ${groupId}.`
   };
 }
 
@@ -515,4 +755,71 @@ async function fetchRolesNameMap(sdk: any): Promise<Map<string, string>> {
     // Ignore
   }
   return map;
+}
+
+async function countPendingInvitesForUser(
+  sdk: any,
+  userId: string,
+  params: NormalizedGroupOwnersParameters
+): Promise<number> {
+  if (params.invitee_approval !== 'direct') {
+    return 0;
+  }
+  const cleanUserId = String(userId || '').trim();
+  if (!cleanUserId) {
+    return 0;
+  }
+  try {
+    const inviteAttr = await findInviteAttribute(sdk, params.invite_attribute_name);
+    if (!inviteAttr) {
+      return 0;
+    }
+    const nowMs = Date.now();
+    const expirationMs = params.invite_expiration_hours * 60 * 60 * 1000;
+    const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(inviteAttr.id));
+    let count = 0;
+    for (const gv of groupValues || []) {
+      const { active } = parseGroupInvites(gv?.value || '', nowMs, expirationMs);
+      if (active.some((inv) => inv.userId === cleanUserId)) {
+        count++;
+      }
+    }
+    return count;
+  } catch (err) {
+    return 0;
+  }
+}
+
+async function fetchPendingInvitesForGroup(
+  sdk: any,
+  groupId: string,
+  params: NormalizedGroupOwnersParameters,
+  userById: Map<string, any>
+): Promise<any[]> {
+  if (params.invitee_approval !== 'direct') {
+    return [];
+  }
+  try {
+    const inviteAttr = await findInviteAttribute(sdk, params.invite_attribute_name);
+    if (!inviteAttr) {
+      return [];
+    }
+    const nowMs = Date.now();
+    const expirationMs = params.invite_expiration_hours * 60 * 60 * 1000;
+    const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(inviteAttr.id));
+    const entry = (groupValues || []).find((gv: any) => String(gv?.group_id || '').trim() === groupId);
+    const { active } = parseGroupInvites(entry?.value || '', nowMs, expirationMs);
+    return active.map((inv) => {
+      const user = userById.get(inv.userId);
+      return {
+        user_id: inv.userId,
+        name: user?.name || `User ${inv.userId}`,
+        email: user?.email || '',
+        invited_at: new Date(inv.invitedAtMs).toISOString(),
+        expires_at: new Date(inv.expiresAtMs).toISOString()
+      };
+    });
+  } catch (err) {
+    return [];
+  }
 }

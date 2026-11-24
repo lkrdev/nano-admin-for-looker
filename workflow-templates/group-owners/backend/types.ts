@@ -9,6 +9,11 @@ import {
 } from '../../../group_ownership';
 import { LookerBackendSDK } from '../../../looker_logging_sdk';
 
+export const DEFAULT_GROUP_INVITES_ATTRIBUTE = 'nano_admin_group_invites';
+export const DEFAULT_INVITE_EXPIRATION_HOURS = 168;
+
+export type InviteeApprovalMode = 'auto' | 'direct';
+
 export { UserIdLimitation, UserIdLimitationMode, UserIdLimitationResult, OwnedGroupNode };
 
 export interface MembershipsParameters {
@@ -23,6 +28,9 @@ export interface MembershipsParameters {
 export interface NormalizedGroupOwnersParameters {
   ownership_attribute_name: string;
   include_subgroups: boolean;
+  invitee_approval: InviteeApprovalMode;
+  invite_attribute_name: string;
+  invite_expiration_hours: number;
   user_id_limitation: {
     mode: UserIdLimitationMode;
     attribute_name: string;
@@ -65,6 +73,16 @@ export function normalizeGroupOwnersParameters(
   ).trim();
   const includeSubgroups =
     rawParams.include_subgroups !== undefined ? Boolean(rawParams.include_subgroups) : true;
+  const inviteeApproval: InviteeApprovalMode =
+    String(rawParams.invitee_approval || '').trim().toLowerCase() === 'auto' ? 'auto' : 'direct';
+  const inviteAttributeName = String(
+    rawParams.invite_attribute_name || DEFAULT_GROUP_INVITES_ATTRIBUTE
+  ).trim();
+  const rawExpHours = Number(rawParams.invite_expiration_hours);
+  const inviteExpirationHours =
+    Number.isFinite(rawExpHours) && rawExpHours > 0
+      ? rawExpHours
+      : DEFAULT_INVITE_EXPIRATION_HOURS;
 
   const rawLimitation = rawParams.user_id_limitation || {};
   const rawMode = rawLimitation.mode || 'scope_groups_minus_privileged';
@@ -102,6 +120,9 @@ export function normalizeGroupOwnersParameters(
   return {
     ownership_attribute_name: ownershipAttributeName,
     include_subgroups: includeSubgroups,
+    invitee_approval: inviteeApproval,
+    invite_attribute_name: inviteAttributeName,
+    invite_expiration_hours: inviteExpirationHours,
     user_id_limitation: {
       mode: normalizedMode,
       attribute_name: attributeName,

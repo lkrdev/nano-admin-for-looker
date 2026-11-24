@@ -275,7 +275,12 @@ export function inspectGroupOwnersScopeOverlapWarnings(
   }>,
   hierarchyByGroupId: Map<string, { max_depth: number; subgroups: SubgroupInfo[] }>
 ): LateralEscalationWarning[] {
-  const groupOwnersWorkflows = (workflows || []).filter((wf: any) => wf.template === 'group-owners');
+  const groupOwnersWorkflows = (workflows || []).filter(
+    (wf: any) =>
+      wf.template === 'group-owners' &&
+      wf.parameters?.invitee_approval === 'auto' &&
+      wf.parameters?.memberships?.allow_add_users !== false
+  );
   const userMutationWorkflows = findUserMutatingWorkflows(workflows);
 
   if (groupOwnersWorkflows.length === 0 || userMutationWorkflows.length === 0) {

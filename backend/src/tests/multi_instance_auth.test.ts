@@ -481,7 +481,10 @@ test('workflow-groups-manager audit_warnings — detects group-owners overlap wi
       id: 'go-wf',
       label: 'Group Owners Delegation',
       template: 'group-owners',
-      parameters: { group_ownership: { attribute_name: 'nano_admin_group_owners' } }
+      parameters: {
+        invitee_approval: 'auto',
+        group_ownership: { attribute_name: 'nano_admin_group_owners' }
+      }
     },
     {
       id: 'um-safe',

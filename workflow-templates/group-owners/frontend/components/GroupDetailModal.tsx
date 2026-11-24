@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 
 export interface GroupDetailModalProps {
+  workflowId?: string;
   groupId: string;
   onClose: () => void;
   onGroupUpdated: () => void;
@@ -10,6 +11,7 @@ export interface GroupDetailModalProps {
 }
 
 export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
+  workflowId,
   groupId,
   onClose,
   onGroupUpdated,
@@ -21,6 +23,7 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
   const [loading, setLoading] = useState<boolean>(true);
   const [actionLoading, setActionLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [inviteStatusMsg, setInviteStatusMsg] = useState<string | null>(null);
   const [details, setDetails] = useState<any | null>(null);
   const [activeSection, setActiveSection] = useState<'members' | 'owners' | 'subgroups'>('members');
 
@@ -42,6 +45,8 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
   const addableChildGroups = details?.addable_child_groups || [];
   const owners = details?.group?.owners || [];
   const capabilities = details?.capabilities?.memberships || {};
+  const inviteeApproval = details?.capabilities?.invitee_approval || 'direct';
+  const pendingInvites = details?.pending_invites || [];
   const limitationMode = details?.capabilities?.user_id_limitation?.mode || 'scope_groups_minus_privileged';
 
   const filteredMembers = useMemo(filterCurrentMembers, [members, memberSearch]);
@@ -122,8 +127,13 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
                 {capabilities.allow_add_users && (
                   <div style={cardBoxStyle}>
                     <div style={{ fontSize: '12px', fontWeight: 700, color: '#334155', marginBottom: '8px' }}>
-                      Add Existing User to Group
+                      {inviteeApproval === 'direct' ? 'Invite User to Group (Requires Invitee Approval)' : 'Add Existing User to Group'}
                     </div>
+                    {inviteStatusMsg && (
+                      <div style={{ padding: '8px 10px', borderRadius: '6px', background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', marginBottom: '8px', fontSize: '12px' }}>
+                        {inviteStatusMsg}
+                      </div>
+                    )}
                     <div style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
                       <input
                         type="text"
@@ -151,8 +161,53 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
                         disabled={actionLoading || !selectedUserIdToAdd}
                         style={primaryBtnStyle}
                       >
-                        Add Member
+                        {inviteeApproval === 'direct' ? 'Send Invite' : 'Add Member'}
                       </button>
+                    </div>
+                  </div>
+                )}
+
+                {inviteeApproval === 'direct' && pendingInvites.length > 0 && (
+                  <div>
+                    <div style={{ fontSize: '13px', fontWeight: 700, color: '#1e293b', marginBottom: '8px' }}>
+                      Pending Invites ({pendingInvites.length})
+                    </div>
+                    <div style={{ border: '1px solid #e2e8f0', borderRadius: '6px', overflow: 'hidden' }}>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                        <thead>
+                          <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left', color: '#64748b' }}>
+                            <th style={{ padding: '8px 12px' }}>Invitee</th>
+                            <th style={{ padding: '8px 12px' }}>Expires</th>
+                            <th style={{ padding: '8px 12px', textAlign: 'right' }}>Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {pendingInvites.map((inv: any) => (
+                            <tr key={inv.user_id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                              <td style={{ padding: '8px 12px' }}>
+                                <div style={{ fontWeight: 600, color: '#0f172a' }}>{inv.name}</div>
+                                <div style={{ fontSize: '11px', color: '#64748b' }}>
+                                  {inv.email ? `${inv.email} • ` : ''}ID: <code>{inv.user_id}</code>
+                                </div>
+                              </td>
+                              <td style={{ padding: '8px 12px', color: '#64748b' }}>
+                                {new Date(inv.expires_at).toLocaleString()}
+                              </td>
+                              <td style={{ padding: '8px 12px', textAlign: 'right' }}>
+                                {capabilities.allow_add_users && (
+                                  <button
+                                    onClick={() => handleCancelInvite(inv.user_id)}
+                                    disabled={actionLoading}
+                                    style={dangerBtnOutlineStyle}
+                                  >
+                                    Cancel Invite
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
                   </div>
                 )}
@@ -493,14 +548,36 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
     if (!selectedUserIdToAdd) return;
     setActionLoading(true);
     setErrorMsg(null);
+    setInviteStatusMsg(null);
     callBackend('add_user_to_group', { group_id: groupId, user_id: selectedUserIdToAdd })
-      .then(() => {
-        addLog(`Added user ${selectedUserIdToAdd} to group ${groupId}`);
+      .then((res) => {
+        if (res?.pending_invite) {
+          const shareRoute = workflowId ? `#/${workflowId}/invites` : '#/invites';
+          const msg = `Invite sent to user ${selectedUserIdToAdd}. Share invite page: ${shareRoute}`;
+          addLog(msg);
+          setInviteStatusMsg(msg);
+        } else {
+          addLog(`Added user ${selectedUserIdToAdd} to group ${groupId}`);
+        }
         setSelectedUserIdToAdd('');
         handleLoadGroupDetails();
         onGroupUpdated();
       })
       .catch((err) => setErrorMsg(err.message || 'Failed to add user to group.'))
+      .finally(() => setActionLoading(false));
+  }
+
+  function handleCancelInvite(userId: string) {
+    setActionLoading(true);
+    setErrorMsg(null);
+    setInviteStatusMsg(null);
+    callBackend('cancel_group_invite', { group_id: groupId, user_id: userId })
+      .then(() => {
+        addLog(`Cancelled pending invite for user ${userId} on group ${groupId}`);
+        handleLoadGroupDetails();
+        onGroupUpdated();
+      })
+      .catch((err) => setErrorMsg(err.message || 'Failed to cancel invite.'))
       .finally(() => setActionLoading(false));
   }
 

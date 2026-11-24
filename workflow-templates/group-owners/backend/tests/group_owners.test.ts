@@ -100,6 +100,11 @@ function buildMockLookerSdk(overrides: Record<string, any> = {}) {
       { id: 'attr_owners', name: 'nano_admin_group_owners', label: 'Group Owners', is_system: false, value_is_hidden: false },
       { id: 'attr_scope', name: 'nano_admin_is_workflow_scope_group', label: 'Scope Group', is_system: false, value_is_hidden: false }
     ],
+    create_user_attribute: async (body: any) => ({
+      id: `attr_${String(body?.name || 'custom')}`,
+      name: body?.name || 'custom'
+    }),
+    update_user_attribute_group_value: async (_groupId: string, _attrId: string, body: { value: string }) => body,
     all_user_attribute_group_values: async (attrId: string) => {
       if (attrId === 'attr_owners') {
         return Array.from(groupOwnerValues.entries())
@@ -583,4 +588,121 @@ test('group-owners: child subgroup mutations enforce hierarchy cycle detection a
   });
   assert.equal(createChildRes.success, true);
   assert.equal(createChildRes.group.id, '50');
+});
+
+test('group-owners: invitee_approval direct flow auto-creates attribute, prunes <=10 expired groups, and supports accept/decline/cancel', async () => {
+  const inviteValues = new Map<string, string>();
+  const now = Date.now();
+  const expiredTs = now - 200 * 60 * 60 * 1000; // 200 hours ago (> 168h default)
+  // Seed 12 groups with expired invites to verify max 10 are pruned per write
+  for (let i = 1; i <= 12; i++) {
+    inviteValues.set(`expired_${i}`, `u:300@${expiredTs}`);
+  }
+
+  let createdAttrCount = 0;
+  let hasInviteAttr = false;
+  let addedMembers: Array<{ groupId: string; userId: string }> = [];
+  let deletedGroupAttrs: string[] = [];
+
+  const sdk = buildMockLookerSdk({
+    all_user_attributes: async () => {
+      const base = [
+        { id: 'attr_owners', name: 'nano_admin_group_owners' },
+        { id: 'attr_scope', name: 'nano_admin_is_workflow_scope_group' }
+      ];
+      if (hasInviteAttr) {
+        base.push({ id: 'attr_invites', name: 'nano_admin_group_invites' });
+      }
+      return base;
+    },
+    create_user_attribute: async (body: any) => {
+      createdAttrCount++;
+      hasInviteAttr = true;
+      return { id: 'attr_invites', name: body.name };
+    },
+    all_user_attribute_group_values: async (attrId: string) => {
+      if (attrId === 'attr_owners') {
+        return [{ group_id: '20', value: 'u:100,g:10' }];
+      }
+      if (attrId === 'attr_scope') {
+        return [{ group_id: '10', value: 'yes' }];
+      }
+      if (attrId === 'attr_invites') {
+        return Array.from(inviteValues.entries()).map(([group_id, value]) => ({ group_id, value }));
+      }
+      return [];
+    },
+    update_user_attribute_group_value: async (groupId: string, _attrId: string, body: any) => {
+      inviteValues.set(String(groupId), String(body?.value || ''));
+      return {};
+    },
+    delete_user_attribute_group_value: async (groupId: string) => {
+      deletedGroupAttrs.push(String(groupId));
+      inviteValues.delete(String(groupId));
+      return {};
+    },
+    add_group_user: async (groupId: string, body: any) => {
+      addedMembers.push({ groupId: String(groupId), userId: String(body.user_id) });
+      return {};
+    }
+  });
+
+  const ownerCtx = makeContext(sdk, { user_id_limitation: { mode: 'exclude_privileged' } }, '100');
+
+  // 1. Default invitee_approval is 'direct': sending invite auto-creates attribute and does NOT immediately add_group_user
+  const inviteRes = await handler(ownerCtx, 'add_user_to_group', {
+    group_id: '20',
+    user_id: '300'
+  });
+  assert.equal(createdAttrCount, 1);
+  assert.equal(inviteRes.pending_invite, true);
+  assert.equal(inviteRes.invite_subroute, 'invites');
+  assert.equal(addedMembers.length, 0);
+  // Bounded pruning: exactly 10 expired groups were pruned on this write
+  assert.equal(deletedGroupAttrs.length, 10);
+
+  // 2. Invitee ('300') sees pending_invites_count = 1 and can list_my_invites
+  const inviteeCtx = makeContext(sdk, { user_id_limitation: { mode: 'exclude_privileged' } }, '300');
+  const landing = await handler(inviteeCtx, 'list_owned_groups', {});
+  assert.equal(landing.pending_invites_count, 1);
+
+  const myInvites = await handler(inviteeCtx, 'list_my_invites', {});
+  assert.equal(myInvites.invites.length, 1);
+  assert.equal(myInvites.invites[0].group_id, '20');
+
+  // 3. Invitee accepts invite -> add_group_user is called and invite is cleared
+  const acceptRes = await handler(inviteeCtx, 'respond_to_invite', {
+    group_id: '20',
+    decision: 'accept'
+  });
+  assert.equal(acceptRes.success, true);
+  assert.deepEqual(addedMembers, [{ groupId: '20', userId: '300' }]);
+  assert.equal(inviteValues.has('20'), false);
+
+  // 4. Owner sends another invite, then cancels it
+  await handler(ownerCtx, 'add_user_to_group', { group_id: '20', user_id: '300' });
+  assert.ok(inviteValues.has('20'));
+  const cancelRes = await handler(ownerCtx, 'cancel_group_invite', { group_id: '20', user_id: '300' });
+  assert.equal(cancelRes.success, true);
+  assert.equal(inviteValues.has('20'), false);
+
+  // 5. Invitee declines an invite -> add_group_user is NOT called and invite is cleared
+  await handler(ownerCtx, 'add_user_to_group', { group_id: '20', user_id: '300' });
+  const declineRes = await handler(inviteeCtx, 'respond_to_invite', {
+    group_id: '20',
+    decision: 'decline'
+  });
+  assert.equal(declineRes.success, true);
+  assert.equal(addedMembers.length, 1); // still only from step 3
+  assert.equal(inviteValues.has('20'), false);
+
+  // 6. invitee_approval: 'auto' adds immediately
+  const autoCtx = makeContext(
+    sdk,
+    { invitee_approval: 'auto', user_id_limitation: { mode: 'exclude_privileged' } },
+    '100'
+  );
+  const autoRes = await handler(autoCtx, 'add_user_to_group', { group_id: '20', user_id: '300' });
+  assert.equal(autoRes.pending_invite, false);
+  assert.equal(addedMembers.length, 2);
 });
