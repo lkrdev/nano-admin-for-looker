@@ -12,17 +12,32 @@ export async function listUsersAction(
   scope: ResolvedScopeContext
 ): Promise<any> {
   const sdk = context.sdk;
+  const canViewGroups = Boolean(params.groups.allow_view);
+  const canViewRoles = Boolean(params.roles.allow_view);
+  const userFields = [
+    'id',
+    'first_name',
+    'last_name',
+    'display_name',
+    'email',
+    'is_disabled',
+    'group_ids',
+    ...(canViewRoles ? ['role_ids'] : [])
+  ].join(',');
+
   const allUsers = await sdk.ok(
     sdk.all_users({
-      fields: 'id,first_name,last_name,display_name,email,is_disabled,group_ids,role_ids,personal_folder_id,home_folder_id'
+      fields: userFields
     })
   );
 
   const inScopeUsers = filterUsersByScope(allUsers || [], scope);
-  const rolesMap = await fetchRolesNameMap(sdk);
+  const rolesMap = canViewRoles ? await fetchRolesNameMap(sdk) : new Map<string, string>();
   const groupNameMap = new Map<string, string>();
-  for (const mg of scope.manageableGroups) {
-    groupNameMap.set(mg.id, mg.name);
+  if (canViewGroups) {
+    for (const mg of scope.manageableGroups) {
+      groupNameMap.set(mg.id, mg.name);
+    }
   }
 
   let creationAttributes: any[] = [];
@@ -35,7 +50,19 @@ export async function listUsersAction(
     }
   }
 
-  const users = inScopeUsers.map((u: any) => formatUserSummary(u, scope, groupNameMap, rolesMap));
+  const users = inScopeUsers.map((u: any) =>
+    formatUserSummary(u, scope, groupNameMap, rolesMap, canViewGroups, canViewRoles)
+  );
+
+  const exposedManageableGroups =
+    canViewGroups || params.profile.allow_create
+      ? scope.manageableGroups.map((g) => ({
+          id: g.id,
+          name: g.name,
+          is_scope_group: g.is_scope_group,
+          ...(canViewRoles && g.role_ids ? { role_ids: g.role_ids } : {})
+        }))
+      : [];
 
   return {
     users,
@@ -44,8 +71,8 @@ export async function listUsersAction(
     scope_info: {
       mode: scope.limitation.mode,
       attribute_name: scope.attributeName,
-      active_scope_groups: scope.manageableGroups.filter((g) => g.is_scope_group),
-      manageable_groups: scope.manageableGroups
+      active_scope_groups: exposedManageableGroups.filter((g) => g.is_scope_group),
+      manageable_groups: exposedManageableGroups
     },
     creation_attributes: creationAttributes
   };
@@ -60,7 +87,22 @@ export async function getUserDetailAction(
   const targetUserId = String(payload?.user_id || '').trim();
   assertTargetUserInScope(targetUserId, scope);
 
-  const user = await context.sdk.ok(context.sdk.user(targetUserId));
+  const canViewGroups = Boolean(params.groups.allow_view);
+  const canViewRoles = Boolean(params.roles.allow_view);
+  const canViewFolderAccess = Boolean(params.folder_access.allow_view);
+  const fields = [
+    'id',
+    'first_name',
+    'last_name',
+    'display_name',
+    'email',
+    'is_disabled',
+    ...(canViewGroups ? ['group_ids'] : []),
+    ...(canViewRoles ? ['role_ids'] : []),
+    ...(canViewFolderAccess ? ['personal_folder_id', 'home_folder_id'] : [])
+  ].join(',');
+
+  const user = await context.sdk.ok(context.sdk.user(targetUserId, fields));
   return {
     user: {
       id: String(user.id),
@@ -73,10 +115,13 @@ export async function getUserDetailAction(
         `User ${user.id}`,
       email: user.email || '',
       is_disabled: Boolean(user.is_disabled),
-      group_ids: (user.group_ids || []).map((g: any) => String(g)),
-      role_ids: (user.role_ids || []).map((r: any) => String(r)),
-      personal_folder_id: user.personal_folder_id ? String(user.personal_folder_id) : null,
-      home_folder_id: user.home_folder_id ? String(user.home_folder_id) : null
+      group_ids: canViewGroups
+        ? (user.group_ids || []).map((g: any) => String(g)).filter((gid: string) => scope.manageableGroupIdsSet.has(gid))
+        : [],
+      role_ids: canViewRoles ? (user.role_ids || []).map((r: any) => String(r)) : [],
+      personal_folder_id:
+        canViewFolderAccess && user.personal_folder_id ? String(user.personal_folder_id) : null,
+      home_folder_id: canViewFolderAccess && user.home_folder_id ? String(user.home_folder_id) : null
     },
     capabilities: params
   };
@@ -116,8 +161,33 @@ export async function createUserAction(
     }
   }
 
-  // Ensure all requested groups are within manageable group hierarchy
+  // Enforce groups.allow_edit: when disabled, only allow assigning the invoking admin's active Scope Groups
+  // (required for scope_groups* visibility) and forbid all other group assignments.
+  if (!params.groups.allow_edit) {
+    if (isScopeGroupsLimitationMode(scope.limitation.mode)) {
+      const activeScopeSet = new Set(scope.adminActiveScopeGroupIds);
+      for (const gid of requestedGroupIds) {
+        if (!activeScopeSet.has(gid)) {
+          throw new Error(
+            `403 Forbidden: Assigning group "${gid}" is not permitted when groups.allow_edit is disabled.`
+          );
+        }
+      }
+    } else if (requestedGroupIds.length > 0) {
+      throw new Error(
+        '403 Forbidden: Assigning groups upon user creation is not permitted when groups.allow_edit is disabled.'
+      );
+    }
+  }
+
+  // Ensure all requested groups are within manageable group hierarchy and do not escalate privileges
   for (const gid of requestedGroupIds) {
+    const blockedReason = scope.blockedGroupReasons?.get(gid);
+    if (blockedReason) {
+      throw new Error(
+        `403 Forbidden: Group "${gid}" cannot be assigned because it ${blockedReason}.`
+      );
+    }
     if (!scope.manageableGroupIdsSet.has(gid)) {
       throw new Error(`403 Forbidden: Group "${gid}" is outside the admin's manageable Scope Group hierarchy.`);
     }
@@ -131,8 +201,10 @@ export async function createUserAction(
     payload?.user_attributes || {}
   );
 
-  // Pre-check to block creating duplicate users that already exist
-  await assertUserDoesNotExist(context.sdk, email, firstName, lastName);
+  // Enforce email format, admin email domain match, and duplicate check
+  if (email) {
+    await validateTargetEmailForAdmin(context.sdk, context.userId, email);
+  }
 
   // 1. Create the base user record
   const newUser = await context.sdk.ok(
@@ -241,6 +313,7 @@ export async function updateUserProfileAction(
     if (!newEmail) {
       throw new Error('A valid non-empty email address is required.');
     }
+    await validateTargetEmailForAdmin(context.sdk, context.userId, newEmail, targetUserId);
     if (typeof context.sdk.update_user_credentials_email === 'function') {
       await context.sdk.ok(
         context.sdk.update_user_credentials_email(targetUserId, { email: newEmail })
@@ -252,14 +325,14 @@ export async function updateUserProfileAction(
 
   let updatedUser: any = null;
   if (Object.keys(updateBody).length > 0) {
-    updatedUser = await context.sdk.ok(context.sdk.update_user(targetUserId, updateBody));
+    updatedUser = await context.sdk.ok(context.sdk.update_user(targetUserId, updateBody, 'id'));
   } else {
-    updatedUser = await context.sdk.ok(context.sdk.user(targetUserId));
+    updatedUser = await context.sdk.ok(context.sdk.user(targetUserId, 'id'));
   }
 
   return {
     success: true,
-    user: updatedUser,
+    user: { id: String(updatedUser?.id || targetUserId) },
     message: `Updated profile for user ${targetUserId}.`
   };
 }
@@ -279,12 +352,12 @@ export async function setUserDisabledAction(
 
   const isDisabled = Boolean(payload?.is_disabled);
   const updated = await context.sdk.ok(
-    context.sdk.update_user(targetUserId, { is_disabled: isDisabled })
+    context.sdk.update_user(targetUserId, { is_disabled: isDisabled }, 'id')
   );
 
   return {
     success: true,
-    user: updated,
+    user: { id: String(updated?.id || targetUserId) },
     message: `User ${targetUserId} has been ${isDisabled ? 'disabled' : 'enabled'}.`
   };
 }
@@ -340,27 +413,33 @@ function formatUserSummary(
   u: any,
   scope: ResolvedScopeContext,
   groupNameMap: Map<string, string>,
-  rolesMap: Map<string, string>
+  rolesMap: Map<string, string>,
+  canViewGroups: boolean,
+  canViewRoles: boolean
 ): any {
   const uid = String(u.id);
-  const userGroupIds: string[] = (u.group_ids || []).map((g: any) => String(g));
-  const userRoleIds: string[] = (u.role_ids || []).map((r: any) => String(r));
+  const userGroupIds: string[] = canViewGroups
+    ? (u.group_ids || []).map((g: any) => String(g)).filter((gid: string) => scope.manageableGroupIdsSet.has(gid))
+    : [];
+  const userRoleIds: string[] = canViewRoles ? (u.role_ids || []).map((r: any) => String(r)) : [];
 
-  const sharedScopeGroupIds = userGroupIds.filter((gid) =>
-    scope.adminActiveScopeGroupIds.includes(gid)
-  );
-  const manageableGroupMemberships = userGroupIds
-    .filter((gid) => scope.manageableGroupIdsSet.has(gid))
-    .map((gid) => ({
-      id: gid,
-      name: groupNameMap.get(gid) || `Group ${gid}`,
-      is_scope_group: scope.adminActiveScopeGroupIds.includes(gid)
-    }));
+  const sharedScopeGroupIds = canViewGroups
+    ? userGroupIds.filter((gid) => scope.adminActiveScopeGroupIds.includes(gid))
+    : [];
+  const manageableGroupMemberships = canViewGroups
+    ? userGroupIds.map((gid) => ({
+        id: gid,
+        name: groupNameMap.get(gid) || `Group ${gid}`,
+        is_scope_group: scope.adminActiveScopeGroupIds.includes(gid)
+      }))
+    : [];
 
-  const directRoles = userRoleIds.map((rid) => ({
-    id: rid,
-    name: rolesMap.get(rid) || `Role ${rid}`
-  }));
+  const directRoles = canViewRoles
+    ? userRoleIds.map((rid) => ({
+        id: rid,
+        name: rolesMap.get(rid) || `Role ${rid}`
+      }))
+    : [];
 
   return {
     id: uid,
@@ -381,36 +460,60 @@ function formatUserSummary(
   };
 }
 
+const BASIC_EMAIL_REGEX = /^[^\s@%,^]+@[^\s@%,^]+\.[^\s@%,^]+$/;
+
+async function validateTargetEmailForAdmin(
+  sdk: any,
+  adminUserId: string,
+  email: string,
+  excludeUserId?: string
+): Promise<void> {
+  if (!BASIC_EMAIL_REGEX.test(email)) {
+    throw new Error('400 Bad Request: A valid email address is required.');
+  }
+  await assertEmailDomainMatchesAdmin(sdk, adminUserId, email);
+  await assertUserDoesNotExist(sdk, email, excludeUserId);
+}
+
+async function assertEmailDomainMatchesAdmin(
+  sdk: any,
+  adminUserId: string,
+  targetEmail: string
+): Promise<void> {
+  const targetDomain = targetEmail.split('@')[1]?.trim().toLowerCase() || '';
+  const adminUser = await sdk.ok(sdk.user(adminUserId, 'id,email'));
+  const adminEmail = String(adminUser?.email || '').trim().toLowerCase();
+  const adminDomain = adminEmail.includes('@') ? adminEmail.split('@')[1].trim() : '';
+
+  if (!adminDomain || !targetDomain || targetDomain !== adminDomain) {
+    throw new Error(
+      '403 Forbidden: Created user email domain must match the invoking administrator\'s email domain.'
+    );
+  }
+}
+
 async function assertUserDoesNotExist(
   sdk: any,
   email: string,
-  firstName: string,
-  lastName: string
+  excludeUserId?: string
 ): Promise<void> {
-  if (email) {
-    if (typeof sdk.search_users === 'function') {
-      const existingByEmail = await sdk.ok(sdk.search_users({ email }));
-      if (Array.isArray(existingByEmail) && existingByEmail.length > 0) {
-        throw new Error(`409 Conflict: A user with email "${email}" already exists.`);
-      }
-    }
+  if (!email) {
+    return;
   }
 
-  const allUsers = await sdk.ok(sdk.all_users({ fields: 'id,first_name,last_name,email' }));
-  for (const existing of allUsers || []) {
-    if (email && String(existing.email || '').trim().toLowerCase() === email.toLowerCase()) {
-      throw new Error(`409 Conflict: A user with email "${email}" already exists (ID: ${existing.id}).`);
-    }
-    if (
-      !email &&
-      firstName &&
-      lastName &&
-      String(existing.first_name || '').trim().toLowerCase() === firstName.toLowerCase() &&
-      String(existing.last_name || '').trim().toLowerCase() === lastName.toLowerCase()
-    ) {
-      throw new Error(
-        `409 Conflict: A user named "${firstName} ${lastName}" already exists (ID: ${existing.id}).`
-      );
+  if (!BASIC_EMAIL_REGEX.test(email)) {
+    throw new Error('400 Bad Request: A valid email address is required.');
+  }
+
+  if (typeof sdk.search_users === 'function') {
+    const existingByEmail = await sdk.ok(sdk.search_users({ email, fields: 'id,email' }));
+    const exactMatch = (Array.isArray(existingByEmail) ? existingByEmail : []).some(
+      (u: any) =>
+        String(u?.email || '').trim().toLowerCase() === email.toLowerCase() &&
+        (!excludeUserId || String(u?.id || '').trim() !== excludeUserId)
+    );
+    if (exactMatch) {
+      throw new Error('409 Conflict: A user with this email already exists.');
     }
   }
 }

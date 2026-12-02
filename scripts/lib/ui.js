@@ -39,6 +39,12 @@ function printDeploymentPreview(config, lookerUsers, status) {
   console.log(`  • GCP Project ID:         ${config.gcp_project_id}`);
   console.log(`  • GCP Region:             ${config.gcp_region}`);
   console.log(`  • Cloud Function Name:    ${config.gcf_name}`);
+  console.log(
+    `  • Cloud Function SA:      ${status.gcfServiceAccountEmail || config.gcf_service_account} (${status.gcfServiceAccountExists ? 'Existing (reusing)' : 'New (will create)'})`
+  );
+  console.log(
+    `  • Secret IAM Scope:       Per-secret roles/secretmanager.secretAccessor (${(status.plannedSecretNames || ['GCF_HMAC_SECRET']).join(', ')})`
+  );
   console.log(`  • Cloud Function Ingress: ${config.gcf_ingress_settings || 'all'}`);
   console.log(`  • GCS Bucket Name:        ${config.gcs_bucket_name}`);
   console.log(`  • Active GCP Account:     ${status.gcpAccount || 'Authenticated User'}`);
@@ -133,7 +139,7 @@ function printDeploymentPreview(config, lookerUsers, status) {
     if (inst.auth_mode === 'oauth') {
       console.log(`      ${branchChar} [Instance ${idx + 1}] OAuth Client ('nano_admin_oauth_client'): [REGISTER / VERIFY REDIRECT URI]`);
     } else {
-      console.log(`      ${branchChar} [Instance ${idx + 1}] User Attribute ('nano_admin_admin_extension_nano_admin_challenge'): [CREATE / VERIFY DOMAIN ALLOWLIST]`);
+      console.log(`      ${branchChar} [Instance ${idx + 1}] User Attribute ('nano_admin_admin_extension_nano_admin_challenge'): [CREATE OR UPDATE]`);
     }
   });
   console.log(`  [ ] Upload Extension Assets to GCS:`);

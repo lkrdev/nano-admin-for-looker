@@ -181,8 +181,8 @@ export const handler = async (
     throw new Error(`Unsupported target object: "${target}". Supported types are: ${Object.keys(TARGETS).join(', ')}`);
   }
 
-  // Resolve user_id limitation scope
-  const limitation = await resolveLimitation(context);
+  // Resolve user_id limitation scope (default to 'self' for user-owned resources)
+  const limitation = await resolveLimitation(context, Boolean(meta.userIdParamName));
 
   // Reject configuration if user_id_limitation is enabled on a global non-user-owned object
   if (limitation.active && !meta.userIdParamName) {
@@ -220,10 +220,9 @@ export const handler = async (
     }
 
     if (limitation.active && meta.userIdParamName && Array.isArray(items)) {
-      const userKey = meta.userIdParamName;
       return items.filter(item => {
-        const ownerId = String(item[userKey] ?? item.user?.id ?? item.id ?? '');
-        return limitation.userIds.includes(ownerId);
+        const ownerId = extractOwnerUserId(item, meta);
+        return ownerId !== '' && limitation.userIds.includes(ownerId);
       });
     }
 
@@ -236,11 +235,14 @@ export const handler = async (
     if (!id) {
       throw new Error(`Object ID is required for operation "read" on target "${target}"`);
     }
+    if (limitation.active && target === 'users' && !limitation.userIds.includes(id)) {
+      throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
+    }
     const item = await sdk.ok(sdkMethod.call(sdk, id, fields));
 
     if (limitation.active && meta.userIdParamName && item) {
-      const ownerId = String(item[meta.userIdParamName] ?? item.user?.id ?? item.id ?? '');
-      if (!limitation.userIds.includes(ownerId)) {
+      const ownerId = extractOwnerUserId(item, meta);
+      if (!ownerId || !limitation.userIds.includes(ownerId)) {
         throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
       }
     }
@@ -250,23 +252,26 @@ export const handler = async (
 
   // 3. CREATE Operation
   if (action === 'create') {
-    const forcedValues = opConfig.values || {};
-    const bodyPayload = payload?.body || payload || {};
-    const createBody = { ...bodyPayload, ...forcedValues };
-    
-    // Remove ID properties in case they were passed during creation
-    delete createBody.id;
-    delete createBody[meta.idParamName];
+    const createBody = buildMutationBody(payload, opConfig, meta, action, context.workflowId);
 
     if (limitation.active && meta.userIdParamName) {
       const userKey = meta.userIdParamName;
+      if (userKey === 'id') {
+        throw new Error(
+          `403 Forbidden: Creating "${target}" is not permitted when user_id_limitation is active (mode: "${limitation.mode}").`
+        );
+      }
       if (createBody[userKey] !== undefined && createBody[userKey] !== null) {
         const specifiedOwner = String(createBody[userKey]);
         if (!limitation.userIds.includes(specifiedOwner)) {
           throw new Error(`403 Forbidden: Specified owner user_id "${specifiedOwner}" is outside allowed user scope`);
         }
       } else if (userKey === 'user_id') {
-        createBody.user_id = context.userId;
+        const invokingUserId = String(context.userId || '').trim();
+        if (!invokingUserId || !limitation.userIds.includes(invokingUserId)) {
+          throw new Error(`403 Forbidden: Invoking user "${invokingUserId}" is outside allowed user scope`);
+        }
+        createBody.user_id = invokingUserId;
       }
     }
 
@@ -279,25 +284,22 @@ export const handler = async (
     if (!id) {
       throw new Error(`Object ID is required for operation "update" on target "${target}"`);
     }
+    if (limitation.active && target === 'users' && !limitation.userIds.includes(id)) {
+      throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
+    }
 
     if (limitation.active && meta.userIdParamName) {
       const readMethodName = meta.operations.read;
       if (readMethodName && typeof sdk[readMethodName] === 'function') {
         const existing = await sdk.ok(sdk[readMethodName].call(sdk, id));
-        const ownerId = String(existing[meta.userIdParamName] ?? existing.user?.id ?? existing.id ?? '');
-        if (!limitation.userIds.includes(ownerId)) {
+        const ownerId = extractOwnerUserId(existing, meta);
+        if (!ownerId || !limitation.userIds.includes(ownerId)) {
           throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
         }
       }
     }
 
-    const forcedValues = opConfig.values || {};
-    const bodyPayload = payload?.body || payload || {};
-    const updateBody = { ...bodyPayload, ...forcedValues };
-    
-    // Remove ID fields from body update payload to prevent API rejection
-    delete updateBody.id;
-    delete updateBody[meta.idParamName];
+    const updateBody = buildMutationBody(payload, opConfig, meta, action, context.workflowId);
 
     if (limitation.active && meta.userIdParamName && updateBody[meta.userIdParamName] !== undefined) {
       const newOwnerId = String(updateBody[meta.userIdParamName]);
@@ -315,13 +317,16 @@ export const handler = async (
     if (!id) {
       throw new Error(`Object ID is required for operation "delete" on target "${target}"`);
     }
+    if (limitation.active && target === 'users' && !limitation.userIds.includes(id)) {
+      throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
+    }
 
     if (limitation.active && meta.userIdParamName) {
       const readMethodName = meta.operations.read;
       if (readMethodName && typeof sdk[readMethodName] === 'function') {
         const existing = await sdk.ok(sdk[readMethodName].call(sdk, id));
-        const ownerId = String(existing[meta.userIdParamName] ?? existing.user?.id ?? existing.id ?? '');
-        if (!limitation.userIds.includes(ownerId)) {
+        const ownerId = extractOwnerUserId(existing, meta);
+        if (!ownerId || !limitation.userIds.includes(ownerId)) {
           throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
         }
       }
@@ -336,9 +341,86 @@ export const handler = async (
 
 // --- Helper Functions ---
 
-async function resolveLimitation(context: WorkflowContext): Promise<UserIdLimitationResult> {
+/**
+ * Extracts the owning user ID for a Looker resource without falling back to the
+ * resource's own `id` on non-user objects (preventing ID collision bypasses on unowned/global resources).
+ */
+function extractOwnerUserId(item: any, meta: TargetMeta): string {
+  if (!item || !meta.userIdParamName) return '';
+  const direct = item[meta.userIdParamName];
+  if (direct !== undefined && direct !== null && String(direct) !== '') {
+    return String(direct);
+  }
+  if (meta.userIdParamName !== 'id' && item.user?.id !== undefined && item.user?.id !== null && String(item.user.id) !== '') {
+    return String(item.user.id);
+  }
+  return '';
+}
+
+/**
+ * Validates and constructs a Looker mutation body from untrusted payload input,
+ * enforcing `opConfig.fields` as a strict allowlist (fail-closed when omitted)
+ * and applying admin-configured `opConfig.values` last.
+ */
+function buildMutationBody(
+  rawPayload: any,
+  opConfig: { fields?: string[]; values?: Record<string, any> },
+  meta: TargetMeta,
+  action: string,
+  workflowId: string
+): Record<string, any> {
+  const bodySource = rawPayload?.body !== undefined ? rawPayload.body : rawPayload;
+  if (bodySource !== undefined && (bodySource === null || typeof bodySource !== 'object' || Array.isArray(bodySource))) {
+    throw new Error(`Invalid payload body for operation "${action}" on workflow "${workflowId}"`);
+  }
+
+  const input = bodySource || {};
+  const configuredFields = opConfig.fields;
+  const allowAll = Array.isArray(configuredFields) && configuredFields.includes('*');
+  const allowedSet = new Set(
+    (Array.isArray(configuredFields) ? configuredFields : []).filter(
+      f => f !== 'id' && f !== meta.idParamName
+    )
+  );
+
+  const sanitized: Record<string, any> = {};
+  const blockedKeys: string[] = [];
+
+  for (const key of Object.keys(input)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      blockedKeys.push(key);
+      continue;
+    }
+    if (key === 'id' || key === meta.idParamName) {
+      continue;
+    }
+    if (!allowAll && !allowedSet.has(key)) {
+      blockedKeys.push(key);
+      continue;
+    }
+    sanitized[key] = input[key];
+  }
+
+  if (blockedKeys.length > 0) {
+    throw new Error(
+      `403 Forbidden: Field(s) "${blockedKeys.join(', ')}" are not permitted for operation "${action}" on workflow "${workflowId}"`
+    );
+  }
+
+  const forcedValues = opConfig.values || {};
+  const result = { ...sanitized, ...forcedValues };
+  delete result.id;
+  delete result[meta.idParamName];
+  return result;
+}
+
+async function resolveLimitation(
+  context: WorkflowContext,
+  isUserOwnedResource: boolean
+): Promise<UserIdLimitationResult> {
   const userLimitationConfig = context.parameters?.user_id_limitation;
-  const defaultMode: UserIdLimitationMode = userLimitationConfig ? 'self' : 'none';
+  const defaultMode: UserIdLimitationMode =
+    userLimitationConfig || isUserOwnedResource ? 'self' : 'none';
   if (context.helpers?.resolveUserIdLimitation) {
     return await context.helpers.resolveUserIdLimitation(userLimitationConfig, defaultMode);
   }

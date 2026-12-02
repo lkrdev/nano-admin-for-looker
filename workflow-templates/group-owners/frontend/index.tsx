@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { GroupDetailModal } from './components/GroupDetailModal';
+import { PendingInvitesView } from './components/PendingInvitesView';
 
 export interface WorkflowComponentProps {
   workflowId: string;
@@ -14,7 +15,10 @@ export interface WorkflowComponentProps {
 }
 
 export const GroupOwnersWorkflow: React.FC<WorkflowComponentProps> = ({
+  workflowId,
   label,
+  subRoute,
+  onNavigateSubRoute,
   addLog,
   callBackend
 }) => {
@@ -32,6 +36,18 @@ export const GroupOwnersWorkflow: React.FC<WorkflowComponentProps> = ({
   useEffect(handleFetchOwnedGroups, []);
 
   // 2. Returned Component JSX
+  if (subRoute === 'invites') {
+    return (
+      <PendingInvitesView
+        workflowId={workflowId}
+        callBackend={callBackend}
+        addLog={addLog}
+        onBack={handleNavigateHome}
+        onResponded={handleFetchOwnedGroups}
+      />
+    );
+  }
+
   if (loading) {
     return (
       <div style={{ padding: '40px', textAlign: 'center', color: '#64748b', fontFamily: 'Inter, system-ui, sans-serif' }}>
@@ -40,8 +56,36 @@ export const GroupOwnersWorkflow: React.FC<WorkflowComponentProps> = ({
     );
   }
 
+  const pendingInvitesCount = Number(data?.pending_invites_count || 0);
+
   return (
     <div style={{ padding: '24px', maxWidth: '1200px', margin: '0 auto', fontFamily: 'Inter, system-ui, sans-serif', color: '#1e293b' }}>
+      {/* Pending Invites Notification Banner */}
+      {pendingInvitesCount > 0 && (
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '12px',
+            padding: '12px 16px',
+            borderRadius: '8px',
+            background: '#eff6ff',
+            border: '1px solid #bfdbfe',
+            color: '#1e40af',
+            marginBottom: '16px',
+            fontSize: '13px'
+          }}
+        >
+          <div>
+            <strong>Pending Group Invites:</strong> You have <strong>{pendingInvitesCount}</strong> pending group membership invite{pendingInvitesCount === 1 ? '' : 's'} awaiting your approval.
+          </div>
+          <button onClick={handleNavigateInvites} style={primaryButtonStyle}>
+            Review Pending Invites
+          </button>
+        </div>
+      )}
+
       {/* Header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '20px' }}>
         <div>
@@ -52,9 +96,14 @@ export const GroupOwnersWorkflow: React.FC<WorkflowComponentProps> = ({
             Manage memberships, group owners, and child subgroups for groups you own (<code>{data?.ownership_attribute_name || 'nano_admin_group_owners'}</code>).
           </p>
         </div>
-        <button onClick={handleFetchOwnedGroups} style={secondaryButtonStyle}>
-          Refresh Groups
-        </button>
+        <div style={{ display: 'flex', gap: '8px' }}>
+          <button onClick={handleNavigateInvites} style={secondaryButtonStyle}>
+            My Pending Invites ({pendingInvitesCount})
+          </button>
+          <button onClick={handleFetchOwnedGroups} style={secondaryButtonStyle}>
+            Refresh Groups
+          </button>
+        </div>
       </div>
 
       {errorMsg && (
@@ -186,6 +235,7 @@ export const GroupOwnersWorkflow: React.FC<WorkflowComponentProps> = ({
       {/* Group Detail Modal */}
       {selectedGroupId && (
         <GroupDetailModal
+          workflowId={workflowId}
           groupId={selectedGroupId}
           onClose={handleCloseGroupModal}
           onGroupUpdated={handleFetchOwnedGroups}
@@ -262,6 +312,18 @@ export const GroupOwnersWorkflow: React.FC<WorkflowComponentProps> = ({
 
   function handleCloseGroupModal() {
     setSelectedGroupId(null);
+  }
+
+  function handleNavigateInvites() {
+    if (onNavigateSubRoute) {
+      onNavigateSubRoute('invites');
+    }
+  }
+
+  function handleNavigateHome() {
+    if (onNavigateSubRoute) {
+      onNavigateSubRoute('');
+    }
   }
 };
 
