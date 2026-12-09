@@ -25,6 +25,10 @@ export interface ScopedFolderAccessItem {
   effective_permission: 'edit' | 'view' | null;
 }
 
+const DEFAULT_FOLDER_PAGE_LIMIT = 25;
+const MAX_FOLDER_PAGE_LIMIT = 50;
+const FOLDER_METADATA_CONCURRENCY = 20;
+
 export async function getUserFolderAccessAction(
   context: WorkflowContext,
   params: NormalizedUserManagementParameters,
@@ -38,11 +42,33 @@ export async function getUserFolderAccessAction(
   const targetUserId = String(payload?.user_id || '').trim();
   assertTargetUserInScope(targetUserId, scope);
 
-  const folders = await evaluateScopedFoldersForUser(context, params, scope, targetUserId);
+  const search = String(payload?.search || '').trim();
+  const parentId = payload?.parent_id !== undefined && payload?.parent_id !== null && String(payload.parent_id).trim() !== ''
+    ? String(payload.parent_id).trim()
+    : null;
+  const rawLimit = Number.parseInt(String(payload?.limit ?? DEFAULT_FOLDER_PAGE_LIMIT), 10);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0
+    ? Math.min(rawLimit, MAX_FOLDER_PAGE_LIMIT)
+    : DEFAULT_FOLDER_PAGE_LIMIT;
+
+  const scopedFolders = await evaluateScopedFoldersForUser(context, params, scope, targetUserId, {
+    search: search || undefined,
+    parentId: parentId || undefined,
+    maxResults: limit + 1
+  });
+
+  const filteredFolders = filterScopedFolders(scopedFolders, search, parentId);
+  const hasMore = filteredFolders.length > limit;
+  const pagedFolders = filteredFolders.slice(0, limit);
+  const parentOptions = buildParentFolderOptions(pagedFolders, parentId);
+
   return {
     user_id: targetUserId,
     allow_edit: params.folder_access.allow_edit,
-    folders
+    folders: pagedFolders,
+    limit,
+    has_more: hasMore,
+    parent_options: parentOptions
   };
 }
 
@@ -68,7 +94,9 @@ export async function setUserFolderAccessAction(
     throw new Error('permission_type must be either "view" or "edit".');
   }
 
-  const folders = await evaluateScopedFoldersForUser(context, params, scope, targetUserId);
+  const folders = await evaluateScopedFoldersForUser(context, params, scope, targetUserId, {
+    targetFolderId: folderId
+  });
   const targetFolder = folders.find((f) => f.folder_id === folderId);
   if (!targetFolder) {
     throw new Error(`403 Forbidden: Folder "${folderId}" is outside the admin's Scope Group folder hierarchy.`);
@@ -142,7 +170,9 @@ export async function removeUserFolderAccessAction(
     throw new Error('folder_id is required.');
   }
 
-  const folders = await evaluateScopedFoldersForUser(context, params, scope, targetUserId);
+  const folders = await evaluateScopedFoldersForUser(context, params, scope, targetUserId, {
+    targetFolderId: folderId
+  });
   const targetFolder = folders.find((f) => f.folder_id === folderId);
   if (!targetFolder) {
     throw new Error(`403 Forbidden: Folder "${folderId}" is outside the admin's Scope Group folder hierarchy.`);
@@ -175,11 +205,19 @@ export async function removeUserFolderAccessAction(
 
 // --- Hoisted Pure Helpers ---
 
+export interface EvaluateScopedFoldersOptions {
+  targetFolderId?: string;
+  search?: string;
+  parentId?: string;
+  maxResults?: number;
+}
+
 export async function evaluateScopedFoldersForUser(
   context: WorkflowContext,
   params: NormalizedUserManagementParameters,
   scope: ResolvedScopeContext,
-  targetUserId: string
+  targetUserId: string,
+  options: EvaluateScopedFoldersOptions = {}
 ): Promise<ScopedFolderAccessItem[]> {
   const sdk = context.sdk;
   if (typeof sdk.all_folders !== 'function') {
@@ -187,13 +225,15 @@ export async function evaluateScopedFoldersForUser(
   }
 
   const [allFolders, targetUser, allGroups] = await Promise.all([
-    sdk.ok(sdk.all_folders()),
+    sdk.ok(sdk.all_folders('id,name,parent_id,content_metadata_id,is_personal,is_personal_descendant')),
     sdk.ok(sdk.user(targetUserId, 'id,group_ids')),
-    typeof sdk.all_groups === 'function' ? sdk.ok(sdk.all_groups({ fields: 'id,name' })) : Promise.resolve([])
+    !scope.groupNameMap && typeof sdk.all_groups === 'function'
+      ? sdk.ok(sdk.all_groups({ fields: 'id,name' }))
+      : Promise.resolve([])
   ]);
 
   const userGroupIds = new Set<string>((targetUser?.group_ids || []).map((g: any) => String(g)));
-  const groupNameMap = new Map<string, string>();
+  const groupNameMap = new Map<string, string>(scope.groupNameMap || []);
   for (const g of allGroups || []) {
     groupNameMap.set(String(g.id), g.name || `Group ${g.id}`);
   }
@@ -219,82 +259,73 @@ export async function evaluateScopedFoldersForUser(
     }
   }
 
-  // Fetch content_metadata and content_metadata_accesses for each candidate folder
+  const isUnrestrictedScope =
+    scope.limitation.mode === 'none' || scope.limitation.mode === 'exclude_privileged';
+
+  const { foldersToFetch, matchingCandidateIdSet } = selectFoldersForMetadataFetch(
+    nonPersonalFolders,
+    folderById,
+    childrenByParentId,
+    options,
+    isUnrestrictedScope
+  );
+
+  // Phase 1: Fetch `inherits` flag (using all_content_metadatas in bulk when available)
   const metaByFolderId = new Map<string, { inherits: boolean; accesses: any[] }>();
-  for (const f of nonPersonalFolders) {
-    const fid = String(f.id);
-    const cmId = String(f.content_metadata_id);
-    let inherits = false;
-    let accesses: any[] = [];
+  await populateFolderInheritsFlags(sdk, foldersToFetch, childrenByParentId, metaByFolderId, options);
 
-    if (typeof sdk.content_metadata === 'function') {
-      try {
-        const cm = await sdk.ok(sdk.content_metadata(cmId));
-        inherits = Boolean(cm?.inherits);
-      } catch (err) {
-        inherits = false;
-      }
-    }
-
-    if (typeof sdk.all_content_metadata_accesses === 'function') {
-      try {
-        accesses = await sdk.ok(sdk.all_content_metadata_accesses(cmId));
-      } catch (err) {
-        accesses = [];
-      }
-    }
-
-    metaByFolderId.set(fid, { inherits, accesses: accesses || [] });
-  }
-
-  // Determine root folders accessible by admin's Scope Groups (or all folders if mode === 'none')
+  // Phase 2: Only fetch `all_content_metadata_accesses` for `inherits === false` folders,
+  // stopping early once `maxResults` matching scoped folders are discovered.
+  const customAccessFolders = foldersToFetch.filter((f: any) => !metaByFolderId.get(String(f.id))?.inherits);
   const scopedPermissionByFolderId = new Map<string, 'view' | 'edit'>();
 
-  if (scope.limitation.mode === 'none' || scope.limitation.mode === 'exclude_privileged') {
-    for (const f of nonPersonalFolders) {
+  if (isUnrestrictedScope) {
+    await runWithConcurrency(customAccessFolders, FOLDER_METADATA_CONCURRENCY, async (f: any) => {
+      const fid = String(f.id);
+      const accesses = await fetchContentMetadataAccesses(sdk, String(f.content_metadata_id));
+      const existing = metaByFolderId.get(fid) || { inherits: false, accesses: [] };
+      existing.accesses = accesses;
+      metaByFolderId.set(fid, existing);
+    });
+    for (const f of foldersToFetch) {
       scopedPermissionByFolderId.set(String(f.id), 'edit');
     }
   } else {
-    for (const f of nonPersonalFolders) {
-      const fid = String(f.id);
-      const meta = metaByFolderId.get(fid);
-      if (!meta) continue;
+    const maxResults = options.maxResults && options.maxResults > 0 ? options.maxResults : Infinity;
+    const batchSize = FOLDER_METADATA_CONCURRENCY;
+    for (let i = 0; i < customAccessFolders.length; i += batchSize) {
+      const batch = customAccessFolders.slice(i, i + batchSize);
+      await Promise.all(
+        batch.map(async (f: any) => {
+          const fid = String(f.id);
+          const accesses = await fetchContentMetadataAccesses(sdk, String(f.content_metadata_id));
+          const existing = metaByFolderId.get(fid) || { inherits: false, accesses: [] };
+          existing.accesses = accesses;
+          metaByFolderId.set(fid, existing);
 
-      const scopePerm = computeHighestScopeGroupPermission(
-        meta.accesses,
-        scope.manageableGroupIdsSet
+          const scopePerm = computeHighestScopeGroupPermission(accesses, scope.manageableGroupIdsSet);
+          if (scopePerm) {
+            scopedPermissionByFolderId.set(fid, scopePerm);
+          }
+        })
       );
-      if (scopePerm) {
-        scopedPermissionByFolderId.set(fid, scopePerm);
-      }
-    }
 
-    // Propagate scope access down to descendant folders
-    const queue = Array.from(scopedPermissionByFolderId.keys());
-    const visited = new Set<string>(queue);
+      propagateScopeToInheritingDescendants(
+        scopedPermissionByFolderId,
+        childrenByParentId,
+        metaByFolderId
+      );
 
-    while (queue.length > 0) {
-      const currentId = queue.shift()!;
-      const parentPerm = scopedPermissionByFolderId.get(currentId)!;
-      const children = childrenByParentId.get(currentId) || [];
-
-      for (const childId of children) {
-        const childMeta = metaByFolderId.get(childId);
-        if (!childMeta?.inherits) {
-          // Detached subfolder (Custom Access): never inherits parent scope.
-          // Any direct Scope Group grants on childId (and its subtree) are already seeded in queue.
-          continue;
+      if (Number.isFinite(maxResults)) {
+        let matchedCount = 0;
+        for (const fid of scopedPermissionByFolderId.keys()) {
+          if (!matchingCandidateIdSet || matchingCandidateIdSet.has(fid)) {
+            matchedCount++;
+            if (matchedCount >= maxResults) break;
+          }
         }
-
-        const existingCap = scopedPermissionByFolderId.get(childId);
-        const mergedCap = mergeHigherPermission(existingCap || null, parentPerm);
-        if (mergedCap) {
-          scopedPermissionByFolderId.set(childId, mergedCap);
-        }
-
-        if (!visited.has(childId)) {
-          visited.add(childId);
-          queue.push(childId);
+        if (matchedCount >= maxResults) {
+          break;
         }
       }
     }
@@ -432,4 +463,280 @@ function mergeHigherPermission(
   if (a === 'edit' || b === 'edit') return 'edit';
   if (a === 'view' || b === 'view') return 'view';
   return null;
+}
+
+async function fetchContentMetadataInherits(sdk: any, cmId: string): Promise<boolean> {
+  if (typeof sdk.content_metadata !== 'function') {
+    return false;
+  }
+  try {
+    const cm = await sdk.ok(sdk.content_metadata(cmId, 'id,inherits'));
+    return Boolean(cm?.inherits);
+  } catch {
+    return false;
+  }
+}
+
+async function fetchContentMetadataAccesses(sdk: any, cmId: string): Promise<any[]> {
+  if (typeof sdk.all_content_metadata_accesses !== 'function') {
+    return [];
+  }
+  try {
+    const accesses = await sdk.ok(
+      sdk.all_content_metadata_accesses(cmId, 'id,content_metadata_id,permission_type,user_id,group_id')
+    );
+    return accesses || [];
+  } catch {
+    return [];
+  }
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  workerFn: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let index = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (index < items.length) {
+      const current = items[index++];
+      await workerFn(current);
+    }
+  });
+  await Promise.all(workers);
+}
+
+function collectAncestorFolderIds(seedIds: string[], folderById: Map<string, any>): Set<string> {
+  const needed = new Set<string>();
+  const queue = [...seedIds];
+  while (queue.length > 0) {
+    const fid = queue.shift()!;
+    if (needed.has(fid)) continue;
+    const folder = folderById.get(fid);
+    if (!folder) continue;
+    needed.add(fid);
+    if (folder.parent_id !== undefined && folder.parent_id !== null) {
+      const pid = String(folder.parent_id);
+      if (!needed.has(pid)) {
+        queue.push(pid);
+      }
+    }
+  }
+  return needed;
+}
+
+function collectSubtreeFolderIds(rootId: string, childrenByParentId: Map<string, string[]>): Set<string> {
+  const subtree = new Set<string>();
+  const queue = [...(childrenByParentId.get(rootId) || [])];
+  while (queue.length > 0) {
+    const fid = queue.shift()!;
+    if (subtree.has(fid)) continue;
+    subtree.add(fid);
+    for (const childId of childrenByParentId.get(fid) || []) {
+      if (!subtree.has(childId)) {
+        queue.push(childId);
+      }
+    }
+  }
+  return subtree;
+}
+
+async function populateFolderInheritsFlags(
+  sdk: any,
+  foldersToFetch: any[],
+  childrenByParentId: Map<string, string[]>,
+  metaByFolderId: Map<string, { inherits: boolean; accesses: any[] }>,
+  options: EvaluateScopedFoldersOptions
+): Promise<void> {
+  const targetIdSet = new Set<string>(foldersToFetch.map((f: any) => String(f.id)));
+  const parentFoldersToBulkFetch =
+    !options.targetFolderId && typeof sdk.all_content_metadatas === 'function' && foldersToFetch.length > 10
+      ? foldersToFetch.filter((f: any) => (childrenByParentId.get(String(f.id)) || []).length > 0)
+      : [];
+
+  if (parentFoldersToBulkFetch.length > 0) {
+    await runWithConcurrency(parentFoldersToBulkFetch, FOLDER_METADATA_CONCURRENCY, async (parent: any) => {
+      try {
+        const children = await sdk.ok(
+          sdk.all_content_metadatas(String(parent.content_metadata_id), 'id,folder_id,inherits')
+        );
+        for (const cm of children || []) {
+          if (cm?.folder_id !== undefined && cm?.folder_id !== null) {
+            const fid = String(cm.folder_id);
+            if (targetIdSet.has(fid)) {
+              metaByFolderId.set(fid, { inherits: Boolean(cm.inherits), accesses: [] });
+            }
+          }
+        }
+      } catch {
+        // Fallback to per-folder lookup below
+      }
+    });
+  }
+
+  const remaining = foldersToFetch.filter((f: any) => !metaByFolderId.has(String(f.id)));
+  await runWithConcurrency(remaining, FOLDER_METADATA_CONCURRENCY, async (f: any) => {
+    const fid = String(f.id);
+    const inherits = await fetchContentMetadataInherits(sdk, String(f.content_metadata_id));
+    metaByFolderId.set(fid, { inherits, accesses: [] });
+  });
+}
+
+function propagateScopeToInheritingDescendants(
+  scopedPermissionByFolderId: Map<string, 'view' | 'edit'>,
+  childrenByParentId: Map<string, string[]>,
+  metaByFolderId: Map<string, { inherits: boolean; accesses: any[] }>
+): void {
+  const queue = Array.from(scopedPermissionByFolderId.keys());
+  const visited = new Set<string>(queue);
+
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    const parentPerm = scopedPermissionByFolderId.get(currentId)!;
+    const children = childrenByParentId.get(currentId) || [];
+
+    for (const childId of children) {
+      const childMeta = metaByFolderId.get(childId);
+      if (!childMeta?.inherits) {
+        continue;
+      }
+
+      const existingCap = scopedPermissionByFolderId.get(childId);
+      const mergedCap = mergeHigherPermission(existingCap || null, parentPerm);
+      if (mergedCap) {
+        scopedPermissionByFolderId.set(childId, mergedCap);
+      }
+
+      if (!visited.has(childId)) {
+        visited.add(childId);
+        queue.push(childId);
+      }
+    }
+  }
+}
+
+function selectFoldersForMetadataFetch(
+  nonPersonalFolders: any[],
+  folderById: Map<string, any>,
+  childrenByParentId: Map<string, string[]>,
+  options: EvaluateScopedFoldersOptions,
+  isUnrestrictedScope: boolean
+): { foldersToFetch: any[]; matchingCandidateIdSet: Set<string> | null } {
+  if (options.targetFolderId) {
+    const needed = collectAncestorFolderIds([options.targetFolderId], folderById);
+    return {
+      foldersToFetch: nonPersonalFolders.filter((f: any) => needed.has(String(f.id))),
+      matchingCandidateIdSet: new Set([options.targetFolderId])
+    };
+  }
+
+  const searchLower = options.search ? options.search.toLowerCase() : '';
+  const parentId = options.parentId || '';
+  if (!searchLower && !parentId) {
+    if (isUnrestrictedScope && options.maxResults && options.maxResults > 0) {
+      const slicedIds = nonPersonalFolders.slice(0, options.maxResults).map((f: any) => String(f.id));
+      const needed = collectAncestorFolderIds(slicedIds, folderById);
+      return {
+        foldersToFetch: nonPersonalFolders.filter((f: any) => needed.has(String(f.id))),
+        matchingCandidateIdSet: new Set(slicedIds)
+      };
+    }
+    return { foldersToFetch: nonPersonalFolders, matchingCandidateIdSet: null };
+  }
+
+  let candidateIds: string[];
+  if (parentId) {
+    if (searchLower) {
+      const subtreeIds = collectSubtreeFolderIds(parentId, childrenByParentId);
+      candidateIds = Array.from(subtreeIds).filter((fid) => {
+        const f = folderById.get(fid);
+        const name = String(f?.name || '').toLowerCase();
+        return name.includes(searchLower) || fid.toLowerCase().includes(searchLower);
+      });
+    } else {
+      candidateIds = childrenByParentId.get(parentId) || [];
+    }
+  } else {
+    candidateIds = nonPersonalFolders
+      .filter((f: any) => {
+        const fid = String(f.id);
+        const name = String(f.name || '').toLowerCase();
+        return name.includes(searchLower) || fid.toLowerCase().includes(searchLower);
+      })
+      .map((f: any) => String(f.id));
+  }
+
+  const effectiveCandidateIds =
+    isUnrestrictedScope && options.maxResults && options.maxResults > 0
+      ? candidateIds.slice(0, options.maxResults)
+      : candidateIds;
+
+  const needed = collectAncestorFolderIds(effectiveCandidateIds, folderById);
+  return {
+    foldersToFetch: nonPersonalFolders.filter((f: any) => needed.has(String(f.id))),
+    matchingCandidateIdSet: new Set(effectiveCandidateIds)
+  };
+}
+
+function filterScopedFolders(
+  scopedFolders: ScopedFolderAccessItem[],
+  search: string,
+  parentId: string | null
+): ScopedFolderAccessItem[] {
+  const searchLower = search.toLowerCase();
+  if (!parentId && !searchLower) {
+    return scopedFolders;
+  }
+
+  if (parentId && !searchLower) {
+    return scopedFolders.filter((f) => f.parent_id === parentId);
+  }
+
+  let allowedIds: Set<string> | null = null;
+  if (parentId) {
+    const childrenByParent = new Map<string, string[]>();
+    for (const f of scopedFolders) {
+      if (f.parent_id) {
+        if (!childrenByParent.has(f.parent_id)) {
+          childrenByParent.set(f.parent_id, []);
+        }
+        childrenByParent.get(f.parent_id)!.push(f.folder_id);
+      }
+    }
+    allowedIds = collectSubtreeFolderIds(parentId, childrenByParent);
+  }
+
+  return scopedFolders.filter((f) => {
+    if (allowedIds && !allowedIds.has(f.folder_id)) {
+      return false;
+    }
+    if (!searchLower) {
+      return true;
+    }
+    return (
+      f.folder_name.toLowerCase().includes(searchLower) ||
+      f.folder_id.toLowerCase().includes(searchLower)
+    );
+  });
+}
+
+function buildParentFolderOptions(
+  scopedFolders: ScopedFolderAccessItem[],
+  selectedParentId: string | null
+): Array<{ id: string; name: string; parent_id: string | null }> {
+  const parentIdsWithChildren = new Set<string>();
+  for (const f of scopedFolders) {
+    if (f.parent_id) {
+      parentIdsWithChildren.add(f.parent_id);
+    }
+  }
+  return scopedFolders
+    .filter((f) => parentIdsWithChildren.has(f.folder_id) || f.folder_id === selectedParentId)
+    .map((f) => ({
+      id: f.folder_id,
+      name: f.folder_name,
+      parent_id: f.parent_id
+    }));
 }

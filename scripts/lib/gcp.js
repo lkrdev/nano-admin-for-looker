@@ -241,6 +241,68 @@ function printDrsTroubleshootingGuide(projectId) {
   console.log('======================================================\n');
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableIamError(err) {
+  const text = `${err?.message || ''} ${err?.stderr || ''}`.toLowerCase();
+  return (
+    text.includes('does not exist') ||
+    text.includes('not found') ||
+    text.includes('invalid_argument') ||
+    text.includes('aborted') ||
+    text.includes('concurrent')
+  );
+}
+
+async function waitForServiceAccountPropagation(saEmail, projectId, maxAttempts = 6) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      execFileSync(
+        'gcloud',
+        ['iam', 'service-accounts', 'describe', saEmail, `--project=${projectId}`],
+        { stdio: 'ignore' }
+      );
+      return;
+    } catch (err) {
+      if (attempt === maxAttempts) {
+        throw new Error(`Timed out waiting for service account ${saEmail} to propagate in IAM.`);
+      }
+      await sleep(2000 * attempt);
+    }
+  }
+}
+
+async function bindSecretAccessorWithRetry(secretName, saEmail, projectId, maxAttempts = 6) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      execFileSync(
+        'gcloud',
+        [
+          'secrets',
+          'add-iam-policy-binding',
+          secretName,
+          `--member=serviceAccount:${saEmail}`,
+          '--role=roles/secretmanager.secretAccessor',
+          `--project=${projectId}`
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      return;
+    } catch (err) {
+      const stderr = err?.stderr ? String(err.stderr).trim() : err?.message || String(err);
+      if (attempt < maxAttempts && isRetryableIamError(err)) {
+        const delayMs = 2000 * attempt;
+        console.log(`⏳ Waiting ${delayMs / 1000}s for IAM propagation before retrying secret binding on ${secretName} (attempt ${attempt}/${maxAttempts})...`);
+        await sleep(delayMs);
+        continue;
+      }
+      throw new Error(`Failed to grant roles/secretmanager.secretAccessor on secret "${secretName}" to ${saEmail}: ${stderr}`);
+    }
+  }
+}
+
 async function deployGCF(config, lookerCreds) {
   console.log('\n☁️ Setting up Google Cloud deployment...');
 
@@ -285,6 +347,8 @@ async function deployGCF(config, lookerCreds) {
       { stdio: 'inherit' }
     );
     console.log(`✅ Created dedicated service account: ${gcfServiceAccount}`);
+    console.log('⏳ Waiting for new service account IAM propagation...');
+    await waitForServiceAccountPropagation(gcfServiceAccount, config.gcp_project_id);
   }
 
   let secretManagerError = null;
@@ -311,9 +375,7 @@ async function deployGCF(config, lookerCreds) {
       execFileSync('gcloud', ['secrets', 'versions', 'add', 'GCF_HMAC_SECRET', `--project=${config.gcp_project_id}`, '--data-file=-'], { input: hmacSecret, stdio: ['pipe', 'inherit', 'inherit'] });
     }
 
-    try {
-      execFileSync('gcloud', ['secrets', 'add-iam-policy-binding', 'GCF_HMAC_SECRET', `--member=serviceAccount:${gcfServiceAccount}`, '--role=roles/secretmanager.secretAccessor', `--project=${config.gcp_project_id}`], { stdio: 'ignore' });
-    } catch (e) {}
+    await bindSecretAccessorWithRetry('GCF_HMAC_SECRET', gcfServiceAccount, config.gcp_project_id);
 
     const instances = Array.isArray(config.instances) && config.instances.length > 0
       ? config.instances
@@ -346,10 +408,8 @@ async function deployGCF(config, lookerCreds) {
         secretBindings.push(`${clientIdSecret}=${clientIdSecret}:latest`);
         secretBindings.push(`${clientSecretSecret}=${clientSecretSecret}:latest`);
 
-        try {
-          execFileSync('gcloud', ['secrets', 'add-iam-policy-binding', clientIdSecret, `--member=serviceAccount:${gcfServiceAccount}`, '--role=roles/secretmanager.secretAccessor', `--project=${config.gcp_project_id}`], { stdio: 'ignore' });
-          execFileSync('gcloud', ['secrets', 'add-iam-policy-binding', clientSecretSecret, `--member=serviceAccount:${gcfServiceAccount}`, '--role=roles/secretmanager.secretAccessor', `--project=${config.gcp_project_id}`], { stdio: 'ignore' });
-        } catch (e) {}
+        await bindSecretAccessorWithRetry(clientIdSecret, gcfServiceAccount, config.gcp_project_id);
+        await bindSecretAccessorWithRetry(clientSecretSecret, gcfServiceAccount, config.gcp_project_id);
       }
     }
   } catch (smErr) {
@@ -361,12 +421,33 @@ async function deployGCF(config, lookerCreds) {
   const instanceAuthModesEnv = resolveInstanceAuthModesEnv(config.instances, config.looker_host, config.looker_port, config.auth_mode);
 
   const ingressSettings = config.gcf_ingress_settings || 'all';
+  const rawTimeout = Number.parseInt(String(config.gcf_timeout ?? 60), 10);
+  const gcfTimeout = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 60;
+  const rawCacheDuration = Number.parseInt(String(config.admin_pages_cache_duration_ms ?? 60000), 10);
+  const cacheDurationMs =
+    Number.isFinite(rawCacheDuration) && rawCacheDuration >= 0 ? rawCacheDuration : 60000;
+  const cacheInvalidationSecretSha256 =
+    typeof config.cache_invalidation_secret_sha256 === 'string'
+      ? config.cache_invalidation_secret_sha256.trim().toLowerCase()
+      : '';
+
+  const envVars = [
+    `BUILD_HASH=${localBuildHash}`,
+    `LOOKER_ALLOWED_INSTANCES=${allowedInstances}`,
+    `LOOKER_INSTANCE_AUTH_MODES=${instanceAuthModesEnv}`,
+    `ADMIN_PAGES_CACHE_DURATION_MS=${cacheDurationMs}`
+  ];
+  if (cacheInvalidationSecretSha256) {
+    envVars.push(`CACHE_INVALIDATION_SECRET_SHA256=${cacheInvalidationSecretSha256}`);
+  }
 
   console.log(`\n🚀 Deploying Cloud Function: ${config.gcf_name} to region ${config.gcp_region}...`);
   console.log(`Configuring dedicated service account: [${gcfServiceAccount}]`);
   console.log(`Configuring instance allowlist: [${allowedInstances}]`);
   console.log(`Configuring instance auth modes: [${instanceAuthModesEnv}]`);
   console.log(`Configuring ingress settings: [${ingressSettings}]`);
+  console.log(`Configuring function timeout: [${gcfTimeout}s]`);
+  console.log(`Configuring index.md cache TTL: [${cacheDurationMs}ms]`);
   const deployArgs = [
     'functions',
     'deploy',
@@ -377,10 +458,11 @@ async function deployGCF(config, lookerCreds) {
     '--trigger-http',
     '--allow-unauthenticated',
     `--ingress-settings=${ingressSettings}`,
+    `--timeout=${gcfTimeout}`,
     `--service-account=${gcfServiceAccount}`,
     '--entry-point=nanoAdminBackend',
     '--source=backend',
-    `--set-env-vars=^|^BUILD_HASH=${localBuildHash}|LOOKER_ALLOWED_INSTANCES=${allowedInstances}|LOOKER_INSTANCE_AUTH_MODES=${instanceAuthModesEnv}`,
+    `--set-env-vars=^|^${envVars.join('|')}`,
     `--set-secrets=${secretBindings.join(',')}`
   ];
 

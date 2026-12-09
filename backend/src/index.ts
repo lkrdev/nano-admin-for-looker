@@ -7,6 +7,7 @@ import {
   releaseChallengeRefreshSlot
 } from './challenge';
 import { handleOAuthAuthorize, handleOAuthTokenExchange } from './oauth';
+import { handleCacheInvalidation } from './cache_invalidation';
 import { actionRegistry } from './actions/registry';
 import { initLookerBackendSDK, LookerBackendSDK, wrapLookerSDKWithLogging, formatHostForLog } from './looker_logging_sdk';
 
@@ -117,6 +118,10 @@ ff.http('nanoAdminBackend', (req: ff.Request, res: ff.Response) => {
     }
     if (requestPath.endsWith('/oauth/token')) {
       await handleOAuthTokenExchange(req, res);
+      return;
+    }
+    if (requestPath.endsWith('/cache/invalidate')) {
+      handleCacheInvalidation(req, res);
       return;
     }
 

@@ -106,6 +106,7 @@ export interface ResolvedScopeContext {
   manageableGroups: ManageableGroupNode[];
   manageableGroupIdsSet: Set<string>;
   blockedGroupReasons?: Map<string, string>;
+  groupNameMap?: Map<string, string>;
 }
 
 export function normalizeParameters(rawParams: Record<string, any> = {}): NormalizedUserManagementParameters {

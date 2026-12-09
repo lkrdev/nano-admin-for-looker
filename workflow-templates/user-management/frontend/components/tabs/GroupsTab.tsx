@@ -72,7 +72,9 @@ export const GroupsTab: React.FC<GroupsTabProps> = ({
         </div>
       )}
 
-      {/* Confirmation Banner when removing from final shared Scope Group */}
+      {!groupsData ? null : (
+        <>
+          {/* Confirmation Banner when removing from final shared Scope Group */}
       {pendingFinalRemovalGroup && (
         <div
           style={{
@@ -188,12 +190,15 @@ export const GroupsTab: React.FC<GroupsTabProps> = ({
           </div>
         </div>
       )}
+        </>
+      )}
     </div>
   );
 
   // 3. Hoisted Function Implementations
   function handleFetchGroups() {
     setLoading(true);
+    setStatusMsg(null);
     callBackend('get_user_groups', { user_id: userId })
       .then((res) => setGroupsData(res))
       .catch((err) => setStatusMsg({ type: 'error', text: err?.message || String(err) }))

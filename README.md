@@ -158,3 +158,27 @@ Register the OAuth client in Looker via the API Explorer (`register_oauth_client
 * **`redirect_uri`**: `https://<your-looker-host>/extensions/oauth2_redirect`
 * **`display_name`**: `Nano Admin Extension`
 * **`enabled`**: `true`
+
+---
+
+## ⚡ Production `index.md` Caching & Cache Invalidation
+
+To avoid fetching `index.md` from Looker on every request, the backend caches the parsed `index.md` configuration in memory per Looker instance host.
+
+* **`ADMIN_PAGES_CACHE_DURATION_MS`**: Controls the in-memory cache TTL in milliseconds. Defaults to **`60000`** (1 minute). Set to `0` to disable caching.
+* **`CACHE_INVALIDATION_SECRET_SHA256`** *(optional)*: A 64-character hex SHA-256 hash of a shared secret (e.g., `printf '%s' 'your-secret' | sha256sum`). When set on the Cloud Function (or via `cache_invalidation_secret_sha256` in `deploy-config.json`), `POST /cache/invalidate` requires the plaintext secret via either the `X-Cache-Invalidation-Secret: <secret>` header or `Authorization: Bearer <secret>`, hashes it with SHA-256, and verifies it using constant-time comparison.
+
+### Invalidating the Cache from CI/CD
+
+When your `nano_admin` LookML project is deployed to production, your continuous deployment pipeline can hit the cache invalidation endpoint on the backend Cloud Function:
+
+```bash
+curl -X POST "https://<your-cloud-function-url>/cache/invalidate" \
+  -H "Content-Type: application/json" \
+  -H "X-Cache-Invalidation-Secret: <your-secret>" \
+  -d '{"instanceHost": "your-looker-instance.looker.app"}'
+```
+
+* Omit the JSON body (or `instanceHost`) to clear cached `index.md` entries for all instances on the handling Cloud Function instance.
+* If `CACHE_INVALIDATION_SECRET_SHA256` is not configured, the `X-Cache-Invalidation-Secret` / `Authorization` header is not required.
+* Note: Because Cloud Functions Gen 2 can scale across multiple warm instances, each instance maintains its own in-memory cache bounded by `ADMIN_PAGES_CACHE_DURATION_MS` (1 minute by default).

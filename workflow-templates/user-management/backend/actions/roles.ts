@@ -108,7 +108,7 @@ export async function evaluateRolesForTargetUser(
 ): Promise<EvaluatedRoleInfo[]> {
   const sdk = context.sdk;
   const [allRoles, targetUser, adminUser] = await Promise.all([
-    sdk.ok(sdk.all_roles({})),
+    sdk.ok(sdk.all_roles({ fields: 'id,name,permission_set,model_set' })),
     sdk.ok(sdk.user(targetUserId, 'id,role_ids,group_ids')),
     sdk.ok(sdk.user(context.userId, 'id,role_ids,group_ids'))
   ]);
@@ -278,7 +278,7 @@ export async function resolveEffectiveRoleIdsForUser(
 
   if (typeof sdk.user_roles === 'function') {
     try {
-      const apiRoles = await sdk.ok(sdk.user_roles({ user_id: userId }));
+      const apiRoles = await sdk.ok(sdk.user_roles({ user_id: userId, fields: 'id' }));
       for (const r of apiRoles || []) {
         if (r.id !== undefined && r.id !== null) {
           effectiveIds.add(String(r.id));
@@ -303,28 +303,33 @@ export async function fetchGroupRolesMap(
   const roleIdsByGroupId = new Map<string, string[]>();
 
   if (typeof sdk.role_groups === 'function') {
-    for (const role of allRoles) {
-      const roleId = String(role.id);
-      try {
-        const groups = await sdk.ok(sdk.role_groups(roleId, 'id,name'));
-        const list = (groups || []).map((g: any) => ({
-          id: String(g.id),
-          name: String(g.name || `Group ${g.id}`)
-        }));
-        groupsByRoleId.set(roleId, list);
-        for (const g of list) {
-          if (!roleIdsByGroupId.has(g.id)) {
-            roleIdsByGroupId.set(g.id, []);
-          }
-          roleIdsByGroupId.get(g.id)!.push(roleId);
+    const roleGroupResults = await Promise.all(
+      allRoles.map(async (role) => {
+        const roleId = String(role.id);
+        try {
+          const groups = await sdk.ok(sdk.role_groups(roleId, 'id,name'));
+          return { roleId, groups: groups || [] };
+        } catch {
+          return { roleId, groups: [] };
         }
-      } catch (err) {
-        // Ignore individual role_groups failure
+      })
+    );
+    for (const { roleId, groups } of roleGroupResults) {
+      const list = groups.map((g: any) => ({
+        id: String(g.id),
+        name: String(g.name || `Group ${g.id}`)
+      }));
+      groupsByRoleId.set(roleId, list);
+      for (const g of list) {
+        if (!roleIdsByGroupId.has(g.id)) {
+          roleIdsByGroupId.set(g.id, []);
+        }
+        roleIdsByGroupId.get(g.id)!.push(roleId);
       }
     }
   } else if (typeof sdk.search_groups_with_hierarchy === 'function') {
     try {
-      const hierarchy = await sdk.ok(sdk.search_groups_with_hierarchy({}));
+      const hierarchy = await sdk.ok(sdk.search_groups_with_hierarchy({ fields: 'id,name,role_ids' }));
       for (const g of hierarchy || []) {
         const gid = String(g.id);
         const gName = String(g.name || `Group ${gid}`);

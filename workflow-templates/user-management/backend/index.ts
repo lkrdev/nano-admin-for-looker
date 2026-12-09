@@ -39,13 +39,30 @@ import {
   updateUserScheduleAction
 } from './actions/telemetry';
 
+const DIRECTORY_ACTIONS = new Set(['list_users', 'create_user']);
+
+function extractSingleUserTargets(action: string, payload: any): string[] | undefined {
+  if (DIRECTORY_ACTIONS.has(action)) {
+    return undefined;
+  }
+  const targets: string[] = [];
+  if (payload?.user_id !== undefined && payload?.user_id !== null) {
+    targets.push(String(payload.user_id));
+  }
+  if (action === 'reassign_user_schedule' && payload?.new_owner_user_id !== undefined && payload?.new_owner_user_id !== null) {
+    targets.push(String(payload.new_owner_user_id));
+  }
+  return targets;
+}
+
 export const handler = async (
   context: WorkflowContext,
   action: string,
   payload: any = {}
 ): Promise<any> => {
   const params = normalizeParameters(context.parameters);
-  const scope = await resolveScopeContext(context, params);
+  const singleUserTargetIds = extractSingleUserTargets(action, payload);
+  const scope = await resolveScopeContext(context, params, { singleUserTargetIds });
 
   if (action === 'list_users') {
     return await listUsersAction(context, params, scope);

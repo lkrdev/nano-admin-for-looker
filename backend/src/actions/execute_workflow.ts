@@ -2,6 +2,7 @@ import path from 'path';
 import { getWorkflows, isUserAuthorized, getScopeGroupUserIds, resolveUserIdLimitation, UserIdLimitationResult, UserIdLimitation, UserIdLimitationMode } from '../auth_utils';
 import { ActionHandler } from './registry';
 import { wrapLookerSDKWithLogging } from '../looker_logging_sdk';
+import { wrapLookerSDKWithRequestCache } from '../request_sdk_cache';
 
 const VALID_TEMPLATE_ID_REGEX = /^[-a-z0-9]{1,50}$/;
 
@@ -55,13 +56,15 @@ export const executeWorkflowHandler: ActionHandler = async (sdk, userId, reqBody
     };
   }
 
-  // Wrap SDK with workflow logging context
-  const workflowSdk = wrapLookerSDKWithLogging(sdk, {
-    userId,
-    instanceHost,
-    workflowId: workflow.id,
-    action: workflowAction
-  });
+  // Wrap SDK with workflow logging context and request-bound read cache
+  const workflowSdk = wrapLookerSDKWithRequestCache(
+    wrapLookerSDKWithLogging(sdk, {
+      userId,
+      instanceHost,
+      workflowId: workflow.id,
+      action: workflowAction
+    })
+  );
 
   // 4. Construct context with framework helpers library and execute
   const context = {

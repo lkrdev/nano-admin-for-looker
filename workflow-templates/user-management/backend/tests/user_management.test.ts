@@ -1377,7 +1377,11 @@ test('user-management: get_user_detail requests minimal fields and enforces allo
   );
   const restrictedRes = await handler(restrictedCtx, 'get_user_detail', { user_id: '200' });
   const restrictedCall = capturedUserFields.find(
-    (c) => c.id === '200' && c.fields !== 'id,group_ids' && c.fields !== 'id,role_ids,group_ids'
+    (c) =>
+      c.id === '200' &&
+      c.fields !== 'id,group_ids' &&
+      c.fields !== 'id,role_ids,group_ids' &&
+      c.fields !== 'id,is_service_account,role_ids,group_ids'
   );
   assert.equal(restrictedCall?.fields, 'id,first_name,last_name,display_name,email,is_disabled');
   assert.deepEqual(restrictedRes.user.group_ids, []);
@@ -1398,7 +1402,11 @@ test('user-management: get_user_detail requests minimal fields and enforces allo
   );
   const allowedRes = await handler(allowedCtx, 'get_user_detail', { user_id: '200' });
   const allowedCall = capturedUserFields.find(
-    (c) => c.id === '200' && c.fields !== 'id,group_ids' && c.fields !== 'id,role_ids,group_ids'
+    (c) =>
+      c.id === '200' &&
+      c.fields !== 'id,group_ids' &&
+      c.fields !== 'id,role_ids,group_ids' &&
+      c.fields !== 'id,is_service_account,role_ids,group_ids'
   );
   assert.equal(
     allowedCall?.fields,
@@ -1533,4 +1541,141 @@ test('user-management: update_user_profile enforces email format, admin domain m
     email: 'bobby@example.com'
   });
   assert.equal(freshRes.user.id, '200');
+});
+
+
+test('user-management: get_user_folder_access paginates to 25 and supports search and parent_id filtering', async () => {
+  const folders: any[] = [
+    { id: 'f_root', name: 'Marketing Root', parent_id: null, content_metadata_id: 'cm_root', is_personal: false }
+  ];
+  for (let i = 1; i <= 30; i++) {
+    folders.push({
+      id: `f_${i}`,
+      name: i <= 5 ? `Alpha ${i}` : `Beta ${i}`,
+      parent_id: 'f_root',
+      content_metadata_id: `cm_${i}`,
+      is_personal: false
+    });
+  }
+
+  let metadataCalls = 0;
+  let accessCalls = 0;
+  const sdk = buildMockLookerSdk({
+    all_folders: async (fields?: string) => {
+      assert.ok(typeof fields === 'string' && fields.includes('content_metadata_id'));
+      return folders;
+    },
+    content_metadata: async (cmId: string, fields?: string) => {
+      metadataCalls++;
+      assert.ok(typeof fields === 'string' && fields.includes('inherits'));
+      return { id: cmId, inherits: cmId !== 'cm_root' };
+    },
+    all_content_metadata_accesses: async (cmId: string, fields?: string) => {
+      accessCalls++;
+      assert.ok(typeof fields === 'string' && fields.includes('permission_type'));
+      if (cmId === 'cm_root') {
+        return [{ id: 'a1', content_metadata_id: 'cm_root', group_id: '10', permission_type: 'edit' }];
+      }
+      return [];
+    }
+  });
+
+  const ctx = makeContext(sdk, { folder_access: { allow_view: true, allow_edit: true } }, '100');
+
+  // Default page limit is 25, checks 26th result via has_more, skips accesses on inherits:true folders
+  const page1 = await handler(ctx, 'get_user_folder_access', { user_id: '200' });
+  assert.equal(page1.folders.length, 25);
+  assert.equal(page1.limit, 25);
+  assert.equal(page1.has_more, true);
+  assert.equal(accessCalls, 1); // Only cm_root has inherits: false
+  assert.ok(page1.parent_options.some((p: any) => p.id === 'f_root'));
+
+  // Search + parent_id narrows metadata calls to matching folders + ancestors
+  metadataCalls = 0;
+  accessCalls = 0;
+  const searchRes = await handler(ctx, 'get_user_folder_access', {
+    user_id: '200',
+    parent_id: 'f_root',
+    search: 'Alpha'
+  });
+  assert.equal(searchRes.folders.length, 5);
+  assert.equal(searchRes.has_more, false);
+  assert.equal(accessCalls, 1);
+  // Only 5 matching folders + 1 ancestor (f_root) = 6 metadata calls instead of 31
+  assert.equal(metadataCalls, 6);
+});
+
+test('user-management: get_user_telemetry skips folder stats and surfaces partial query warnings', async () => {
+  let allFoldersCalled = false;
+  const sdk = buildMockLookerSdk({
+    all_folders: async () => {
+      allFoldersCalled = true;
+      return [];
+    },
+    scheduled_plans_for_user: async () => [
+      { id: 'sp_1', name: 'Daily Report', enabled: true, user_id: '200' }
+    ],
+    run_inline_query: async (req: any) => {
+      if (req?.body?.view === 'conversation') {
+        throw new Error('conversation explore unavailable');
+      }
+      if (req?.body?.view === 'history') {
+        return [{ 'history.query_run_count': 42, 'history.approximate_usage_in_minutes': 12 }];
+      }
+      return [];
+    }
+  });
+
+  const ctx = makeContext(
+    sdk,
+    { telemetry: { allow_view_metrics: true, allow_manage_schedules: true } },
+    '100'
+  );
+  const res = await handler(ctx, 'get_user_telemetry', { user_id: '200' });
+
+  assert.equal(allFoldersCalled, false);
+  assert.equal(res.metrics.accessible_folders_count, undefined);
+  assert.equal(res.metrics.query_run_count_30d, 42);
+  assert.equal(res.metrics.active_schedules_count, 1);
+  assert.ok(Array.isArray(res.warnings) && res.warnings.length === 1);
+  assert.match(res.warnings[0], /CA conversation telemetry failed/);
+});
+
+
+test('user-management: single-user actions verify scope directly without calling all_users or all_group_users', async () => {
+  let allUsersCalled = false;
+  let allGroupUsersCalled = false;
+
+  const sdk = buildMockLookerSdk({
+    all_users: async () => {
+      allUsersCalled = true;
+      return [];
+    },
+    all_group_users: async () => {
+      allGroupUsersCalled = true;
+      return [];
+    }
+  });
+
+  const ctx = makeContext(sdk, { folder_access: { allow_view: true } }, '100');
+
+  // In-scope regular user 200 succeeds without all_users or all_group_users
+  const okRes = await handler(ctx, 'get_user_folder_access', { user_id: '200' });
+  assert.equal(okRes.user_id, '200');
+  assert.equal(allUsersCalled, false);
+  assert.equal(allGroupUsersCalled, false);
+
+  // Privileged user 300 (service account in Scope Group) is still blocked
+  await assert.rejects(
+    async () => await handler(ctx, 'get_user_folder_access', { user_id: '300' }),
+    /403 Forbidden/
+  );
+  assert.equal(allUsersCalled, false);
+  assert.equal(allGroupUsersCalled, false);
+
+  // Out-of-scope user 999 is still blocked
+  await assert.rejects(
+    async () => await handler(ctx, 'get_user_folder_access', { user_id: '999' }),
+    /403 Forbidden/
+  );
 });

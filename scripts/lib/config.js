@@ -93,11 +93,20 @@ function saveConfig(configPath, config) {
     };
   });
 
+  const rawTimeout = Number.parseInt(String(config.gcf_timeout ?? 60), 10);
+  const rawCacheDuration = Number.parseInt(String(config.admin_pages_cache_duration_ms ?? 60000), 10);
   const safeConfig = {
     gcp_project_id: config.gcp_project_id,
     gcp_region: config.gcp_region,
     gcf_name: config.gcf_name,
     gcf_ingress_settings: normalizeIngressSettings(config.gcf_ingress_settings),
+    gcf_timeout: Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 60,
+    admin_pages_cache_duration_ms:
+      Number.isFinite(rawCacheDuration) && rawCacheDuration >= 0 ? rawCacheDuration : 60000,
+    cache_invalidation_secret_sha256:
+      typeof config.cache_invalidation_secret_sha256 === 'string'
+        ? config.cache_invalidation_secret_sha256.trim().toLowerCase()
+        : '',
     gcs_bucket_name: config.gcs_bucket_name,
     instances: safeInstances
   };
@@ -159,13 +168,20 @@ function getSavedConnectionConfig(config) {
 }
 
 function getSavedGCPConfig(config) {
+  const rawCacheDuration = Number.parseInt(String(config.admin_pages_cache_duration_ms ?? 60000), 10);
+  const rawTimeout = Number.parseInt(String(config.gcf_timeout ?? 60), 10);
   const gcp = {
     gcp_project_id: config.gcp_project_id,
     gcp_region: config.gcp_region,
     gcf_name: config.gcf_name,
     gcf_service_account: config.gcf_service_account || buildDedicatedServiceAccountEmail(config.gcp_project_id),
     gcf_ingress_settings: normalizeIngressSettings(config.gcf_ingress_settings),
-    gcs_bucket_name: config.gcs_bucket_name
+    gcs_bucket_name: config.gcs_bucket_name,
+    gcf_timeout: Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 60,
+    admin_pages_cache_duration_ms:
+      Number.isFinite(rawCacheDuration) && rawCacheDuration >= 0 ? rawCacheDuration : 60000,
+    cache_invalidation_secret_sha256:
+      typeof config.cache_invalidation_secret_sha256 === 'string' ? config.cache_invalidation_secret_sha256 : ''
   };
   if (config.gcf_url) {
     gcp.gcf_url = config.gcf_url;

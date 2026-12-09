@@ -223,7 +223,11 @@ export async function buildEvaluatedUserAttributes(
     allowedRulesByNameLower.set(r.name.toLowerCase(), r);
   }
 
-  const allAttributes = await sdk.ok(sdk.all_user_attributes({}));
+  const allAttributes = await sdk.ok(
+    sdk.all_user_attributes({
+      fields: 'id,name,label,type,default_value,user_can_view,user_can_edit,value_is_hidden'
+    })
+  );
 
   let targetUserValues: any[] = [];
   if (typeof sdk.user_attribute_user_values === 'function') {
@@ -363,7 +367,7 @@ async function resolveScopeGroupValuesForAttribute(
     return [];
   }
   try {
-    const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(attributeId));
+    const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(attributeId, 'group_id,value'));
     const valuesSet = new Set<string>();
     for (const gv of groupValues || []) {
       const gid = String(gv.group_id);

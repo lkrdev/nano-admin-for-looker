@@ -53,6 +53,7 @@ export const RolesTab: React.FC<RolesTabProps> = ({
         </div>
       )}
 
+      {!rolesData ? null : (
       <div style={cardStyle}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
           <div>
@@ -126,12 +127,14 @@ export const RolesTab: React.FC<RolesTabProps> = ({
           </tbody>
         </table>
       </div>
+      )}
     </div>
   );
 
   // 3. Hoisted Function Implementations
   function handleFetchRoles() {
     setLoading(true);
+    setStatusMsg(null);
     callBackend('get_user_roles', { user_id: userId })
       .then((res) => {
         setRolesData(res);

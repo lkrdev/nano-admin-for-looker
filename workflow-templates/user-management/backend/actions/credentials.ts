@@ -15,7 +15,12 @@ export async function getUserCredentialsAction(
   assertTargetUserInScope(targetUserId, scope);
 
   const sdk = context.sdk;
-  const user = await sdk.ok(sdk.user(targetUserId));
+  const user = await sdk.ok(
+    sdk.user(
+      targetUserId,
+      'id,email,credentials_email,credentials_totp,credentials_saml,credentials_oidc,credentials_google,credentials_ldap,credentials_looker_openid'
+    )
+  );
 
   let emailCreds: any = user?.credentials_email || null;
   if (!emailCreds && typeof sdk.user_credentials_email === 'function') {
@@ -120,7 +125,7 @@ export async function createEmailCredentialsAction(
   const targetUserId = String(payload?.user_id || '').trim();
   assertTargetUserInScope(targetUserId, scope);
 
-  const user = await context.sdk.ok(context.sdk.user(targetUserId));
+  const user = await context.sdk.ok(context.sdk.user(targetUserId, 'id,email'));
   const existingEmail = String(user?.email || '').trim();
   const requestedEmail = String(payload?.email || existingEmail).trim();
 

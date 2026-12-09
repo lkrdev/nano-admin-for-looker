@@ -1,4 +1,5 @@
 import {
+  resolveSingleUsersLimitation,
   resolveUserIdLimitation,
   UserIdLimitationMode
 } from '../../../auth_utils';
@@ -18,21 +19,23 @@ import {
   WorkflowContext
 } from './types';
 
+export interface ResolveScopeOptions {
+  singleUserTargetIds?: string[];
+}
+
 export async function resolveScopeContext(
   context: WorkflowContext,
-  params: NormalizedUserManagementParameters
+  params: NormalizedUserManagementParameters,
+  options: ResolveScopeOptions = {}
 ): Promise<ResolvedScopeContext> {
   const sdk = context.sdk;
   const attributeName = params.user_id_limitation.attribute_name;
-  const limitation = await resolveLimitation(context, params);
+  const [limitation, adminActiveScopeGroupIds] = await Promise.all([
+    resolveLimitation(context, params, options.singleUserTargetIds),
+    resolveAdminActiveScopeGroupIds(sdk, context.userId, attributeName)
+  ]);
 
-  const adminActiveScopeGroupIds = await resolveAdminActiveScopeGroupIds(
-    sdk,
-    context.userId,
-    attributeName
-  );
-
-  const { manageableGroups, blockedGroupReasons } = await resolveManageableGroupHierarchy(
+  const { manageableGroups, blockedGroupReasons, groupNameMap } = await resolveManageableGroupHierarchy(
     sdk,
     adminActiveScopeGroupIds,
     params.user_id_limitation.mode,
@@ -48,7 +51,8 @@ export async function resolveScopeContext(
     adminActiveScopeGroupIds,
     manageableGroups,
     manageableGroupIdsSet,
-    blockedGroupReasons
+    blockedGroupReasons,
+    groupNameMap
   };
 }
 
@@ -73,12 +77,22 @@ export function isScopeGroupsLimitationMode(mode: UserIdLimitationMode): boolean
 
 async function resolveLimitation(
   context: WorkflowContext,
-  params: NormalizedUserManagementParameters
+  params: NormalizedUserManagementParameters,
+  singleUserTargetIds?: string[]
 ): Promise<UserIdLimitationResult> {
   const limitationConfig = {
     ...params.user_id_limitation,
     include_subgroups: true
   };
+  if (Array.isArray(singleUserTargetIds)) {
+    return await resolveSingleUsersLimitation(
+      context.sdk,
+      context.userId,
+      singleUserTargetIds,
+      limitationConfig,
+      'scope_groups_minus_privileged'
+    );
+  }
   if (context.helpers?.resolveUserIdLimitation) {
     return await context.helpers.resolveUserIdLimitation(
       limitationConfig,
@@ -105,13 +119,13 @@ export async function resolveAdminActiveScopeGroupIds(
       return [];
     }
 
-    const allAttrs = await sdk.ok(sdk.all_user_attributes({}));
+    const allAttrs = await sdk.ok(sdk.all_user_attributes({ fields: 'id,name' }));
     const targetAttr = (allAttrs || []).find((a: any) => a.name === attributeName);
     if (!targetAttr) {
       return [];
     }
 
-    const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(targetAttr.id));
+    const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(targetAttr.id, 'group_id,value'));
     return (groupValues || [])
       .filter((gv: any) => String(gv.value || '').trim().toLowerCase() === 'yes')
       .map((gv: any) => String(gv.group_id))
@@ -127,33 +141,44 @@ export async function resolveManageableGroupHierarchy(
   mode: UserIdLimitationMode,
   adminUserId?: string,
   params?: NormalizedUserManagementParameters
-): Promise<{ manageableGroups: ManageableGroupNode[]; blockedGroupReasons: Map<string, string> }> {
+): Promise<{
+  manageableGroups: ManageableGroupNode[];
+  blockedGroupReasons: Map<string, string>;
+  groupNameMap?: Map<string, string>;
+}> {
   // In 'self' mode, users can only manage themselves and must not manage Scope Groups or subgroups.
   if (mode === 'self') {
     return { manageableGroups: [], blockedGroupReasons: new Map<string, string>() };
   }
 
   let allGroups: any[] = [];
-  try {
-    if (typeof sdk.all_groups === 'function') {
-      allGroups = await sdk.ok(sdk.all_groups({ fields: 'id,name' }));
-    }
-  } catch (err) {
-    allGroups = [];
-  }
+  let hierarchyItems: any[] = [];
+  await Promise.all([
+    (async () => {
+      try {
+        if (typeof sdk.all_groups === 'function') {
+          allGroups = await sdk.ok(sdk.all_groups({ fields: 'id,name' }));
+        }
+      } catch {
+        allGroups = [];
+      }
+    })(),
+    (async () => {
+      if (typeof sdk.search_groups_with_hierarchy === 'function') {
+        try {
+          hierarchyItems = await sdk.ok(
+            sdk.search_groups_with_hierarchy({ fields: 'id,name,parent_group_ids,role_ids' })
+          );
+        } catch {
+          hierarchyItems = [];
+        }
+      }
+    })()
+  ]);
 
   const groupNameMap = new Map<string, string>();
   for (const g of allGroups || []) {
     groupNameMap.set(String(g.id), g.name || `Group ${g.id}`);
-  }
-
-  let hierarchyItems: any[] = [];
-  if (typeof sdk.search_groups_with_hierarchy === 'function') {
-    try {
-      hierarchyItems = await sdk.ok(sdk.search_groups_with_hierarchy({}));
-    } catch (err) {
-      hierarchyItems = [];
-    }
   }
 
   for (const item of hierarchyItems || []) {
@@ -183,11 +208,12 @@ export async function resolveManageableGroupHierarchy(
           : []
       };
     });
-    return await filterGroupsByAdminCapabilities(sdk, candidates, hierarchyItems, adminUserId, params);
+    const filtered = await filterGroupsByAdminCapabilities(sdk, candidates, hierarchyItems, adminUserId, params);
+    return { ...filtered, groupNameMap };
   }
 
   if (adminActiveScopeGroupIds.length === 0) {
-    return { manageableGroups: [], blockedGroupReasons: new Map<string, string>() };
+    return { manageableGroups: [], blockedGroupReasons: new Map<string, string>(), groupNameMap };
   }
 
   // Build parent -> child adjacency list from search_groups_with_hierarchy
@@ -256,13 +282,14 @@ export async function resolveManageableGroupHierarchy(
     }
   }
 
-  return await filterGroupsByAdminCapabilities(
+  const filtered = await filterGroupsByAdminCapabilities(
     sdk,
     Array.from(visited.values()),
     hierarchyItems,
     adminUserId,
     params
   );
+  return { ...filtered, groupNameMap };
 }
 
 async function filterGroupsByAdminCapabilities(
@@ -280,7 +307,7 @@ async function filterGroupsByAdminCapabilities(
   let allRoles: any[] = [];
   if (typeof sdk.all_roles === 'function') {
     try {
-      allRoles = await sdk.ok(sdk.all_roles({}));
+      allRoles = await sdk.ok(sdk.all_roles({ fields: 'id,name,permission_set,model_set' }));
     } catch {
       allRoles = [];
     }
