@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 
 export interface GroupDetailModalProps {
+  workflowId?: string;
   groupId: string;
   onClose: () => void;
   onGroupUpdated: () => void;
@@ -10,6 +11,7 @@ export interface GroupDetailModalProps {
 }
 
 export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
+  workflowId,
   groupId,
   onClose,
   onGroupUpdated,
@@ -21,31 +23,40 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
   const [loading, setLoading] = useState<boolean>(true);
   const [actionLoading, setActionLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [inviteStatusMsg, setInviteStatusMsg] = useState<string | null>(null);
   const [details, setDetails] = useState<any | null>(null);
   const [activeSection, setActiveSection] = useState<'members' | 'owners' | 'subgroups'>('members');
 
   const [memberSearch, setMemberSearch] = useState<string>('');
   const [addUserSearch, setAddUserSearch] = useState<string>('');
+  const [appliedAddUserSearch, setAppliedAddUserSearch] = useState<string>('');
+  const [addableUserResults, setAddableUserResults] = useState<any[]>([]);
+  const [addableUsersHasMore, setAddableUsersHasMore] = useState<boolean>(false);
+  const [searchingAddableUsers, setSearchingAddableUsers] = useState<boolean>(false);
   const [selectedUserIdToAdd, setSelectedUserIdToAdd] = useState<string>('');
 
   const [ownerTypeToAdd, setOwnerTypeToAdd] = useState<'user' | 'group'>('user');
+  const [ownerUserSearch, setOwnerUserSearch] = useState<string>('');
+  const [appliedOwnerUserSearch, setAppliedOwnerUserSearch] = useState<string>('');
+  const [eligibleUserResults, setEligibleUserResults] = useState<any[]>([]);
+  const [eligibleUsersHasMore, setEligibleUsersHasMore] = useState<boolean>(false);
+  const [searchingEligibleUsers, setSearchingEligibleUsers] = useState<boolean>(false);
   const [selectedOwnerIdToAdd, setSelectedOwnerIdToAdd] = useState<string>('');
 
   const [selectedExistingSubgroupId, setSelectedExistingSubgroupId] = useState<string>('');
   const [newSubgroupName, setNewSubgroupName] = useState<string>('');
 
   const members = details?.members || [];
-  const addableUsers = details?.addable_users || [];
-  const eligibleUsers = details?.eligible_users || [];
-  const allGroups = details?.all_groups || [];
+  const candidateGroups = details?.candidate_groups || details?.all_groups || [];
   const subgroups = details?.subgroups || [];
   const addableChildGroups = details?.addable_child_groups || [];
   const owners = details?.group?.owners || [];
   const capabilities = details?.capabilities?.memberships || {};
-  const limitationMode = details?.capabilities?.user_id_limitation?.mode || 'exclude_privileged';
+  const inviteeApproval = details?.capabilities?.invitee_approval || 'direct';
+  const pendingInvites = details?.pending_invites || [];
+  const limitationMode = details?.capabilities?.user_id_limitation?.mode || 'scope_groups_minus_privileged';
 
   const filteredMembers = useMemo(filterCurrentMembers, [members, memberSearch]);
-  const filteredAddableUsers = useMemo(filterCandidateUsers, [addableUsers, addUserSearch]);
 
   useEffect(handleLoadGroupDetails, [groupId]);
 
@@ -122,25 +133,49 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
                 {capabilities.allow_add_users && (
                   <div style={cardBoxStyle}>
                     <div style={{ fontSize: '12px', fontWeight: 700, color: '#334155', marginBottom: '8px' }}>
-                      Add Existing User to Group
+                      {inviteeApproval === 'direct' ? 'Invite User to Group (Requires Invitee Approval)' : 'Add Existing User to Group'}
                     </div>
-                    <div style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
+                    {inviteStatusMsg && (
+                      <div style={{ padding: '8px 10px', borderRadius: '6px', background: '#ecfdf5', border: '1px solid #a7f3d0', color: '#065f46', marginBottom: '8px', fontSize: '12px' }}>
+                        {inviteStatusMsg}
+                      </div>
+                    )}
+                    <form onSubmit={handleSearchAddableUsersSubmit} style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
                       <input
                         type="text"
-                        placeholder="Filter eligible users by name, email, or ID..."
+                        placeholder="Search users by name, email, or ID and press Enter..."
                         value={addUserSearch}
                         onChange={handleAddUserSearchChange}
                         style={{ ...inputStyle, flex: 1 }}
                       />
-                    </div>
+                      <button
+                        type="submit"
+                        disabled={searchingAddableUsers}
+                        style={secondaryBtnSmallStyle}
+                      >
+                        {searchingAddableUsers ? 'Searching...' : 'Search'}
+                      </button>
+                      {appliedAddUserSearch && (
+                        <button
+                          type="button"
+                          onClick={handleClearAddableUserSearch}
+                          disabled={searchingAddableUsers}
+                          style={secondaryBtnSmallStyle}
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </form>
                     <div style={{ display: 'flex', gap: '8px' }}>
                       <select
                         value={selectedUserIdToAdd}
                         onChange={handleSelectedUserChange}
                         style={{ ...inputStyle, flex: 1 }}
                       >
-                        <option value="">-- Select User ({filteredAddableUsers.length} available) --</option>
-                        {filteredAddableUsers.map((u: any) => (
+                        <option value="">
+                          -- Select User ({addableUserResults.length}{addableUsersHasMore ? '+' : ''} available) --
+                        </option>
+                        {addableUserResults.map((u: any) => (
                           <option key={u.id} value={u.id}>
                             {u.name} {u.email ? `(${u.email})` : ''} [ID: {u.id}]
                           </option>
@@ -151,8 +186,58 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
                         disabled={actionLoading || !selectedUserIdToAdd}
                         style={primaryBtnStyle}
                       >
-                        Add Member
+                        {inviteeApproval === 'direct' ? 'Send Invite' : 'Add Member'}
                       </button>
+                    </div>
+                    {addableUsersHasMore && (
+                      <div style={{ marginTop: '8px', fontSize: '11px', color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', padding: '6px 10px' }}>
+                        Results are truncated at 25 users. Enter a name, email, or ID and press Search to narrow down.
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {inviteeApproval === 'direct' && pendingInvites.length > 0 && (
+                  <div>
+                    <div style={{ fontSize: '13px', fontWeight: 700, color: '#1e293b', marginBottom: '8px' }}>
+                      Pending Invites ({pendingInvites.length})
+                    </div>
+                    <div style={{ border: '1px solid #e2e8f0', borderRadius: '6px', overflow: 'hidden' }}>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                        <thead>
+                          <tr style={{ background: '#f8fafc', borderBottom: '1px solid #e2e8f0', textAlign: 'left', color: '#64748b' }}>
+                            <th style={{ padding: '8px 12px' }}>Invitee</th>
+                            <th style={{ padding: '8px 12px' }}>Expires</th>
+                            <th style={{ padding: '8px 12px', textAlign: 'right' }}>Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {pendingInvites.map((inv: any) => (
+                            <tr key={inv.user_id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                              <td style={{ padding: '8px 12px' }}>
+                                <div style={{ fontWeight: 600, color: '#0f172a' }}>{inv.name}</div>
+                                <div style={{ fontSize: '11px', color: '#64748b' }}>
+                                  {inv.email ? `${inv.email} • ` : ''}ID: <code>{inv.user_id}</code>
+                                </div>
+                              </td>
+                              <td style={{ padding: '8px 12px', color: '#64748b' }}>
+                                {new Date(inv.expires_at).toLocaleString()}
+                              </td>
+                              <td style={{ padding: '8px 12px', textAlign: 'right' }}>
+                                {capabilities.allow_add_users && (
+                                  <button
+                                    onClick={() => handleCancelInvite(inv.user_id)}
+                                    disabled={actionLoading}
+                                    style={dangerBtnOutlineStyle}
+                                  >
+                                    Cancel Invite
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
                   </div>
                 )}
@@ -223,6 +308,34 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
                     <div style={{ fontSize: '12px', fontWeight: 700, color: '#334155', marginBottom: '8px' }}>
                       Add Group Owner
                     </div>
+                    {ownerTypeToAdd === 'user' && (
+                      <form onSubmit={handleSearchEligibleUsersSubmit} style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
+                        <input
+                          type="text"
+                          placeholder="Search owner users by name, email, or ID and press Enter..."
+                          value={ownerUserSearch}
+                          onChange={handleOwnerUserSearchChange}
+                          style={{ ...inputStyle, flex: 1 }}
+                        />
+                        <button
+                          type="submit"
+                          disabled={searchingEligibleUsers}
+                          style={secondaryBtnSmallStyle}
+                        >
+                          {searchingEligibleUsers ? 'Searching...' : 'Search'}
+                        </button>
+                        {appliedOwnerUserSearch && (
+                          <button
+                            type="button"
+                            onClick={handleClearEligibleUserSearch}
+                            disabled={searchingEligibleUsers}
+                            style={secondaryBtnSmallStyle}
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </form>
+                    )}
                     <div style={{ display: 'flex', gap: '8px' }}>
                       <select
                         value={ownerTypeToAdd}
@@ -238,15 +351,17 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
                         style={{ ...inputStyle, flex: 1 }}
                       >
                         <option value="">
-                          {ownerTypeToAdd === 'user' ? '-- Select Owner User --' : '-- Select Owner Group --'}
+                          {ownerTypeToAdd === 'user'
+                            ? `-- Select Owner User (${eligibleUserResults.length}${eligibleUsersHasMore ? '+' : ''} available) --`
+                            : '-- Select Owner Group --'}
                         </option>
                         {ownerTypeToAdd === 'user'
-                          ? eligibleUsers.map((u: any) => (
+                          ? eligibleUserResults.map((u: any) => (
                               <option key={u.id} value={u.id}>
                                 {u.name} {u.email ? `(${u.email})` : ''} [u:{u.id}]
                               </option>
                             ))
-                          : allGroups.map((g: any) => (
+                          : candidateGroups.map((g: any) => (
                               <option key={g.id} value={g.id}>
                                 {g.name} [g:{g.id}]
                               </option>
@@ -260,6 +375,11 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
                         Add Owner
                       </button>
                     </div>
+                    {ownerTypeToAdd === 'user' && eligibleUsersHasMore && (
+                      <div style={{ marginTop: '8px', fontSize: '11px', color: '#92400e', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '6px', padding: '6px 10px' }}>
+                        Results are truncated at 25 users. Enter a name, email, or ID and press Search to narrow down.
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -440,29 +560,86 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
     );
   }
 
-  function filterCandidateUsers() {
-    if (!addUserSearch.trim()) return addableUsers;
-    const term = addUserSearch.toLowerCase();
-    return addableUsers.filter(
-      (u: any) =>
-        String(u.name || '').toLowerCase().includes(term) ||
-        String(u.email || '').toLowerCase().includes(term) ||
-        String(u.id || '').toLowerCase().includes(term)
-    );
-  }
-
   function handleLoadGroupDetails() {
     setLoading(true);
     setErrorMsg(null);
+    setAddUserSearch('');
+    setAppliedAddUserSearch('');
+    setOwnerUserSearch('');
+    setAppliedOwnerUserSearch('');
     callBackend('get_group_details', { group_id: groupId })
       .then((res) => {
         setDetails(res);
+        setAddableUserResults(res?.addable_users || []);
+        setAddableUsersHasMore(Boolean(res?.addable_users_has_more));
+        setEligibleUserResults(res?.eligible_users || []);
+        setEligibleUsersHasMore(Boolean(res?.eligible_users_has_more));
         setLoading(false);
       })
       .catch((err) => {
         setErrorMsg(err.message || 'Failed to load group details.');
         setLoading(false);
       });
+  }
+
+  function runCandidateUserSearch(searchTerm: string, excludeMembers: boolean) {
+    if (excludeMembers) {
+      setSearchingAddableUsers(true);
+      setAppliedAddUserSearch(searchTerm);
+    } else {
+      setSearchingEligibleUsers(true);
+      setAppliedOwnerUserSearch(searchTerm);
+    }
+    setErrorMsg(null);
+    callBackend('search_candidate_users', {
+      group_id: groupId,
+      search: searchTerm,
+      exclude_members: excludeMembers,
+      limit: 25
+    })
+      .then((res) => {
+        if (excludeMembers) {
+          setAddableUserResults(res?.users || []);
+          setAddableUsersHasMore(Boolean(res?.has_more));
+          setSelectedUserIdToAdd('');
+        } else {
+          setEligibleUserResults(res?.users || []);
+          setEligibleUsersHasMore(Boolean(res?.has_more));
+          setSelectedOwnerIdToAdd('');
+        }
+      })
+      .catch((err) => setErrorMsg(err.message || 'Failed to search candidate users.'))
+      .finally(() => {
+        if (excludeMembers) {
+          setSearchingAddableUsers(false);
+        } else {
+          setSearchingEligibleUsers(false);
+        }
+      });
+  }
+
+  function handleSearchAddableUsersSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    runCandidateUserSearch(addUserSearch.trim(), true);
+  }
+
+  function handleClearAddableUserSearch() {
+    setAddUserSearch('');
+    runCandidateUserSearch('', true);
+  }
+
+  function handleOwnerUserSearchChange(e: React.ChangeEvent<HTMLInputElement>) {
+    setOwnerUserSearch(e.target.value);
+  }
+
+  function handleSearchEligibleUsersSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    runCandidateUserSearch(ownerUserSearch.trim(), false);
+  }
+
+  function handleClearEligibleUserSearch() {
+    setOwnerUserSearch('');
+    runCandidateUserSearch('', false);
   }
 
   function handleSelectMembersTab() {
@@ -493,14 +670,36 @@ export const GroupDetailModal: React.FC<GroupDetailModalProps> = ({
     if (!selectedUserIdToAdd) return;
     setActionLoading(true);
     setErrorMsg(null);
+    setInviteStatusMsg(null);
     callBackend('add_user_to_group', { group_id: groupId, user_id: selectedUserIdToAdd })
-      .then(() => {
-        addLog(`Added user ${selectedUserIdToAdd} to group ${groupId}`);
+      .then((res) => {
+        if (res?.pending_invite) {
+          const shareRoute = workflowId ? `#/${workflowId}/invites` : '#/invites';
+          const msg = `Invite sent to user ${selectedUserIdToAdd}. Share invite page: ${shareRoute}`;
+          addLog(msg);
+          setInviteStatusMsg(msg);
+        } else {
+          addLog(`Added user ${selectedUserIdToAdd} to group ${groupId}`);
+        }
         setSelectedUserIdToAdd('');
         handleLoadGroupDetails();
         onGroupUpdated();
       })
       .catch((err) => setErrorMsg(err.message || 'Failed to add user to group.'))
+      .finally(() => setActionLoading(false));
+  }
+
+  function handleCancelInvite(userId: string) {
+    setActionLoading(true);
+    setErrorMsg(null);
+    setInviteStatusMsg(null);
+    callBackend('cancel_group_invite', { group_id: groupId, user_id: userId })
+      .then(() => {
+        addLog(`Cancelled pending invite for user ${userId} on group ${groupId}`);
+        handleLoadGroupDetails();
+        onGroupUpdated();
+      })
+      .catch((err) => setErrorMsg(err.message || 'Failed to cancel invite.'))
       .finally(() => setActionLoading(false));
   }
 

@@ -78,11 +78,20 @@ export const handler = async (
 
     const userIdField = findUserIdFieldInExplore(exploreMeta, exploreName);
     const limitationRes = await resolveUserIdFilterValues(context, limitation);
-    const queryFilters = buildEnforcedFilters(payload?.filters || {}, limitationRes, userIdField);
-
-    validatePerformancePresets(exploreConfig, payload?.fields || [], queryFilters, exploreMeta);
-
     const rowLimit = calculateRowLimit(payload?.limit, exploreConfig.max_row_limit);
+
+    if (isEmptyActiveScope(limitationRes)) {
+      return {
+        explore_name: exploreName,
+        rows: [],
+        row_count: 0,
+        limit_applied: rowLimit
+      };
+    }
+
+    const userFilters = payload?.filters || {};
+    validatePerformancePresets(exploreConfig, payload?.fields || [], userFilters, exploreMeta);
+    const queryFilters = buildEnforcedFilters(userFilters, limitationRes, userIdField);
 
     const queryResults = await executeInlineQuery(
       context.sdk,
@@ -108,11 +117,18 @@ export const handler = async (
 
     const userIdField = findUserIdFieldInExplore(exploreMeta, exploreName);
     const limitationRes = await resolveUserIdFilterValues(context, limitation);
-    const queryFilters = buildEnforcedFilters(payload?.filters || {}, limitationRes, userIdField);
-
-    validatePerformancePresets(exploreConfig, payload?.fields || [], queryFilters, exploreMeta);
-
     const rowLimit = calculateRowLimit(payload?.limit, exploreConfig.max_row_limit);
+
+    if (isEmptyActiveScope(limitationRes)) {
+      return {
+        explore_name: exploreName,
+        sql: '-- No accessible users in scope; query skipped.'
+      };
+    }
+
+    const userFilters = payload?.filters || {};
+    validatePerformancePresets(exploreConfig, payload?.fields || [], userFilters, exploreMeta);
+    const queryFilters = buildEnforcedFilters(userFilters, limitationRes, userIdField);
 
     const sqlData = await executeInlineQuery(
       context.sdk,
@@ -141,11 +157,18 @@ export const handler = async (
 
     const userIdField = findUserIdFieldInExplore(exploreMeta, exploreName);
     const limitationRes = await resolveUserIdFilterValues(context, limitation);
-    const queryFilters = buildEnforcedFilters(payload?.filters || {}, limitationRes, userIdField);
-
-    validatePerformancePresets(exploreConfig, payload?.fields || [], queryFilters, exploreMeta);
-
     const rowLimit = calculateRowLimit(payload?.limit, exploreConfig.max_row_limit);
+
+    if (isEmptyActiveScope(limitationRes)) {
+      return {
+        explore_name: exploreName,
+        csv_data: ''
+      };
+    }
+
+    const userFilters = payload?.filters || {};
+    validatePerformancePresets(exploreConfig, payload?.fields || [], userFilters, exploreMeta);
+    const queryFilters = buildEnforcedFilters(userFilters, limitationRes, userIdField);
 
     const csvData = await executeInlineQuery(
       context.sdk,
@@ -298,6 +321,10 @@ async function resolveUserIdFilterValues(
   return await resolveUserIdLimitation(context.sdk, context.userId, limitation, 'self');
 }
 
+function isEmptyActiveScope(resolution: UserIdLimitationResult): boolean {
+  return Boolean(resolution.active && (!resolution.userIds || resolution.userIds.length === 0));
+}
+
 function buildEnforcedFilters(
   userFilters: Record<string, string>,
   resolution: UserIdLimitationResult,
@@ -306,12 +333,11 @@ function buildEnforcedFilters(
   const filters: Record<string, string> = { ...userFilters };
 
   if (resolution.active) {
-    const fieldName = userIdFieldName || 'user.id';
     if (!resolution.userIds || resolution.userIds.length === 0) {
-      filters[fieldName] = '-*'; // Matches no users if no scope group user IDs found
-    } else {
-      filters[fieldName] = resolution.userIds.join(',');
+      throw new Error('Cannot build query filters: active user scope resolved to zero users.');
     }
+    const fieldName = userIdFieldName || 'user.id';
+    filters[fieldName] = resolution.userIds.join(',');
   }
 
   return filters;
@@ -326,10 +352,34 @@ function validatePerformancePresets(
   const requiredFields = getRequiredFilterFields(exploreConfig);
 
   if (requiredFields.length > 0) {
+    const dimensions: any[] = Array.isArray(exploreMeta?.fields?.dimensions)
+      ? exploreMeta.fields.dimensions
+      : [];
+    const dimGroupByName = new Map<string, string>();
+    for (const dim of dimensions) {
+      if (dim?.name && dim?.dimension_group) {
+        dimGroupByName.set(String(dim.name), String(dim.dimension_group));
+      }
+    }
+
     const hasRequiredFilter = Object.keys(filters).some(filterField => {
+      if (String(filters[filterField] ?? '').trim().length === 0) {
+        return false;
+      }
+
       return requiredFields.some(reqField => {
         if (filterField === reqField) return true;
-        // Accept dimension group siblings (e.g. history.created_date when history.created_time is specified)
+
+        // Prefer explore dimension_group metadata when available
+        const reqGroup = dimGroupByName.get(reqField);
+        if (reqGroup) {
+          const filterGroup = dimGroupByName.get(filterField);
+          const reqView = reqField.split('.')[0];
+          const filterView = filterField.split('.')[0];
+          return Boolean(filterGroup && filterGroup === reqGroup && filterView === reqView);
+        }
+
+        // Fallback to naming convention when dimension_group metadata is unavailable
         const parts = reqField.split('.');
         if (parts.length === 2) {
           const groupPrefix = `${parts[0]}.${parts[1].split('_')[0]}_`;

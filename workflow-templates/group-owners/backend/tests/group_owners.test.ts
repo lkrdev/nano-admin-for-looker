@@ -88,10 +88,10 @@ function buildMockLookerSdk(overrides: Record<string, any> = {}) {
 
   const hierarchyParents = new Map<string, string[]>([
     ['10', []],
-    ['20', []],
+    ['20', ['10']],
     ['21', ['20']],
     ['30', []],
-    ['40', []]
+    ['40', ['10']]
   ]);
 
   const baseSdk: any = {
@@ -100,6 +100,11 @@ function buildMockLookerSdk(overrides: Record<string, any> = {}) {
       { id: 'attr_owners', name: 'nano_admin_group_owners', label: 'Group Owners', is_system: false, value_is_hidden: false },
       { id: 'attr_scope', name: 'nano_admin_is_workflow_scope_group', label: 'Scope Group', is_system: false, value_is_hidden: false }
     ],
+    create_user_attribute: async (body: any) => ({
+      id: `attr_${String(body?.name || 'custom')}`,
+      name: body?.name || 'custom'
+    }),
+    update_user_attribute_group_value: async (_groupId: string, _attrId: string, body: { value: string }) => body,
     all_user_attribute_group_values: async (attrId: string) => {
       if (attrId === 'attr_owners') {
         return Array.from(groupOwnerValues.entries())
@@ -252,6 +257,15 @@ test('group_ownership: strictly parses and formats canonical u:<id>,g:<id> speci
     { type: 'group', id: '30' }
   ]);
   assert.equal(formatted, 'u:10,u:5,g:20,g:30');
+
+  assert.throws(
+    () => formatGroupOwnerSpecifiers([{ type: 'user', id: '123,u:999' }]),
+    /Invalid owner ID/i
+  );
+  assert.throws(
+    () => formatGroupOwnerSpecifiers([{ type: 'group', id: '123:456' }]),
+    /Invalid owner ID/i
+  );
 });
 
 test('group-owners: list_owned_groups resolves direct and inherited subgroup ownership', async () => {
@@ -275,9 +289,22 @@ test('group-owners: list_owned_groups resolves direct and inherited subgroup own
   assert.equal(resDirect.groups[0].subgroups.length, 0);
 });
 
-test('group-owners: get_group_details & user membership mutations enforce exclude_privileged by default', async () => {
+test('group-owners: default scope_groups_minus_privileged blocks cross-scope users when no Scope Groups are configured', async () => {
   const sdk = buildMockLookerSdk();
   const ctx = makeContext(sdk, {}, '100');
+
+  const detail = await handler(ctx, 'get_group_details', { group_id: '20' });
+  assert.deepEqual(detail.addable_users, []);
+
+  await assert.rejects(
+    async () => await handler(ctx, 'add_user_to_group', { group_id: '20', user_id: '300' }),
+    /403 Forbidden: User "300" is outside the allowed user_id_limitation \(scope_groups_minus_privileged\)/i
+  );
+});
+
+test('group-owners: get_group_details & user membership mutations enforce exclude_privileged when configured', async () => {
+  const sdk = buildMockLookerSdk();
+  const ctx = makeContext(sdk, { user_id_limitation: { mode: 'exclude_privileged' } }, '100');
 
   // 1. get_group_details succeeds for owned group '20' and excludes Super Admin ('1') & Service Bot ('2') from addable_users
   const detail = await handler(ctx, 'get_group_details', { group_id: '20' });
@@ -307,7 +334,7 @@ test('group-owners: get_group_details & user membership mutations enforce exclud
 
 test('group-owners: update_group_owner adds/removes owners and blocks privileged user owners', async () => {
   const sdk = buildMockLookerSdk();
-  const ctx = makeContext(sdk, {}, '100');
+  const ctx = makeContext(sdk, { user_id_limitation: { mode: 'exclude_privileged' } }, '100');
 
   // 1. Add user '300' as an owner of group '20'
   const addOwnerRes = await handler(ctx, 'update_group_owner', {
@@ -338,6 +365,112 @@ test('group-owners: update_group_owner adds/removes owners and blocks privileged
     operation: 'remove'
   });
   assert.equal(remOwnerRes.raw_value, 'u:100,g:10');
+
+  // 4. Adding/removing group owners under exclude_privileged is unsupported
+  await assert.rejects(
+    async () =>
+      await handler(ctx, 'update_group_owner', {
+        group_id: '20',
+        owner_type: 'group',
+        owner_id: '40',
+        operation: 'add'
+      }),
+    /403 Forbidden: Group owner operations are not supported under user_id_limitation mode "exclude_privileged"/i
+  );
+
+  // 5. Under scope_groups (with include_subgroups: true):
+  //    - delimiter/specifier injection & out-of-scope groups are rejected
+  //    - unowned groups inside the active Scope Group ('40' under '10') CAN be added as group owner
+  //    - with include_subgroups: false, descendant subgroup '21' is outside allowed scope groups
+  const scopedCtx = makeContext(sdk, { user_id_limitation: { mode: 'scope_groups', include_subgroups: true } }, '100');
+  await assert.rejects(
+    async () =>
+      await handler(scopedCtx, 'update_group_owner', {
+        group_id: '20',
+        owner_type: 'group',
+        owner_id: '30,u:999',
+        operation: 'add'
+      }),
+    /403 Forbidden: Group "30,u:999" is outside the allowed scope groups/i
+  );
+  await assert.rejects(
+    async () =>
+      await handler(scopedCtx, 'update_group_owner', {
+        group_id: '20',
+        owner_type: 'group',
+        owner_id: '30',
+        operation: 'add'
+      }),
+    /403 Forbidden: Group "30" is outside the allowed scope groups/i
+  );
+
+  const addScopedGroupOwnerRes = await handler(scopedCtx, 'update_group_owner', {
+    group_id: '20',
+    owner_type: 'group',
+    owner_id: '40',
+    operation: 'add'
+  });
+  assert.equal(addScopedGroupOwnerRes.raw_value, 'u:100,g:10,g:40');
+
+  const scopedNoSubgroupsCtx = makeContext(
+    sdk,
+    { user_id_limitation: { mode: 'scope_groups', include_subgroups: false } },
+    '100'
+  );
+  await assert.rejects(
+    async () =>
+      await handler(scopedNoSubgroupsCtx, 'update_group_owner', {
+        group_id: '20',
+        owner_type: 'group',
+        owner_id: '21',
+        operation: 'add'
+      }),
+    /403 Forbidden: Group "21" is outside the allowed scope groups/i
+  );
+
+  // 7. Removing an out-of-scope/privileged user owner ('1') is rejected
+  await assert.rejects(
+    async () =>
+      await handler(ctx, 'update_group_owner', {
+        group_id: '20',
+        owner_type: 'user',
+        owner_id: '1',
+        operation: 'remove'
+      }),
+    /403 Forbidden: User "1" is outside the allowed user_id_limitation/i
+  );
+
+  // 4. Case-varied or invalid operation/owner_type cannot bypass limitation checks
+  await assert.rejects(
+    async () =>
+      await handler(ctx, 'update_group_owner', {
+        group_id: '20',
+        owner_type: 'User',
+        owner_id: '1',
+        operation: 'ADD'
+      }),
+    /403 Forbidden: User "1" is outside the allowed user_id_limitation/i
+  );
+  await assert.rejects(
+    async () =>
+      await handler(ctx, 'update_group_owner', {
+        group_id: '20',
+        owner_type: 'user',
+        owner_id: '1',
+        operation: 'add\0'
+      }),
+    /Invalid operation/i
+  );
+  await assert.rejects(
+    async () =>
+      await handler(ctx, 'update_group_owner', {
+        group_id: '20',
+        owner_type: 'admin',
+        owner_id: '1',
+        operation: 'add'
+      }),
+    /Invalid owner_type/i
+  );
 });
 
 test('group-owners: child subgroup mutations enforce hierarchy cycle detection and capability flags', async () => {
@@ -345,6 +478,7 @@ test('group-owners: child subgroup mutations enforce hierarchy cycle detection a
   const ctx = makeContext(
     sdk,
     {
+      user_id_limitation: { mode: 'scope_groups', include_subgroups: true },
       memberships: {
         allow_add_existing_groups: true,
         allow_remove_child_groups: true,
@@ -360,15 +494,276 @@ test('group-owners: child subgroup mutations enforce hierarchy cycle detection a
     /400 Bad Request: Cannot add an ancestor group as a child subgroup \(cycle detected\)/i
   );
 
-  // 2. Adding available group '40' as a child of '20' succeeds
-  const addChildRes = await handler(ctx, 'add_child_group', { parent_group_id: '20', child_group_id: '40' });
+  // 2. Adding unowned group '40' or another owner's group '30' as a child is blocked (403)
+  await assert.rejects(
+    async () => await handler(ctx, 'add_child_group', { parent_group_id: '20', child_group_id: '40' }),
+    /403 Forbidden: Group "40" is not in the invoking user's owned group hierarchy/i
+  );
+  await assert.rejects(
+    async () => await handler(ctx, 'add_child_group', { parent_group_id: '20', child_group_id: '30' }),
+    /403 Forbidden: Child group "30" is outside the allowed scope groups/i
+  );
+
+  // 3. Adding a group that the invoking user also owns (within Scope Group) succeeds under include_subgroups: true
+  const sdkBothOwned = buildMockLookerSdk({
+    all_user_attribute_group_values: async (attrId: string) => {
+      if (attrId === 'attr_scope') {
+        return [{ group_id: '10', value: 'yes' }];
+      }
+      return [
+        { group_id: '20', value: 'u:100,g:10' },
+        { group_id: '30', value: 'u:999' },
+        { group_id: '40', value: 'u:100' }
+      ];
+    }
+  });
+  const ctxBothOwned = makeContext(
+    sdkBothOwned,
+    {
+      user_id_limitation: { mode: 'scope_groups', include_subgroups: true },
+      memberships: {
+        allow_add_existing_groups: true,
+        allow_remove_child_groups: true,
+        allow_create_subgroups: true
+      }
+    },
+    '100'
+  );
+  const addChildRes = await handler(ctxBothOwned, 'add_child_group', {
+    parent_group_id: '20',
+    child_group_id: '40'
+  });
   assert.equal(addChildRes.success, true);
 
-  // 3. Creating a new child group under '20' creates group '50' and attaches it
+  // 4. When include_subgroups: false under scope_groups, unowned group '40' inside Scope Group '10' CAN be added as child and appears in addable_child_groups
+  const sdkUnownedInScope = buildMockLookerSdk();
+  const ctxNoInherit = makeContext(
+    sdkUnownedInScope,
+    {
+      include_subgroups: false,
+      user_id_limitation: { mode: 'scope_groups', include_subgroups: true },
+      memberships: {
+        allow_add_existing_groups: true,
+        allow_remove_child_groups: true,
+        allow_create_subgroups: true
+      }
+    },
+    '100'
+  );
+  const detailsNoInherit = await handler(ctxNoInherit, 'get_group_details', { group_id: '20' });
+  assert.ok(detailsNoInherit.candidate_groups.some((g: any) => g.id === '40'));
+  assert.ok(!detailsNoInherit.candidate_groups.some((g: any) => g.id === '30'));
+  assert.ok(detailsNoInherit.addable_child_groups.some((g: any) => g.id === '40'));
+
+  const addUnownedInScopeRes = await handler(ctxNoInherit, 'add_child_group', {
+    parent_group_id: '20',
+    child_group_id: '40'
+  });
+  assert.equal(addUnownedInScopeRes.success, true);
+
+  // 5. Under mode: 'self' and 'scope_groups_minus_privileged', candidate_groups and addable_child_groups are empty and add_child_group is rejected
+  for (const blockedMode of ['self', 'scope_groups_minus_privileged'] as const) {
+    const ctxBlocked = makeContext(
+      buildMockLookerSdk(),
+      {
+        include_subgroups: false,
+        user_id_limitation: { mode: blockedMode },
+        memberships: { allow_add_existing_groups: true }
+      },
+      '100'
+    );
+    const detailsBlocked = await handler(ctxBlocked, 'get_group_details', { group_id: '20' });
+    assert.deepEqual(detailsBlocked.candidate_groups, []);
+    assert.deepEqual(detailsBlocked.addable_child_groups, []);
+    await assert.rejects(
+      async () => await handler(ctxBlocked, 'add_child_group', { parent_group_id: '20', child_group_id: '40' }),
+      new RegExp(`403 Forbidden: Adding existing child groups is not supported under user_id_limitation mode "${blockedMode}"`, 'i')
+    );
+  }
+
+  // 6. Creating a new child group under '20' creates group '50' and attaches it
   const createChildRes = await handler(ctx, 'create_child_group', {
     parent_group_id: '20',
     group_name: 'Marketing Regional Subgroup'
   });
   assert.equal(createChildRes.success, true);
   assert.equal(createChildRes.group.id, '50');
+});
+
+test('group-owners: invitee_approval direct flow auto-creates attribute, prunes <=10 expired groups, and supports accept/decline/cancel', async () => {
+  const inviteValues = new Map<string, string>();
+  const now = Date.now();
+  const expiredTs = now - 200 * 60 * 60 * 1000; // 200 hours ago (> 168h default)
+  // Seed 12 groups with expired invites to verify max 10 are pruned per write
+  for (let i = 1; i <= 12; i++) {
+    inviteValues.set(`expired_${i}`, `u:300@${expiredTs}`);
+  }
+
+  let createdAttrCount = 0;
+  let hasInviteAttr = false;
+  let addedMembers: Array<{ groupId: string; userId: string }> = [];
+  let deletedGroupAttrs: string[] = [];
+
+  const sdk = buildMockLookerSdk({
+    all_user_attributes: async () => {
+      const base = [
+        { id: 'attr_owners', name: 'nano_admin_group_owners' },
+        { id: 'attr_scope', name: 'nano_admin_is_workflow_scope_group' }
+      ];
+      if (hasInviteAttr) {
+        base.push({ id: 'attr_invites', name: 'nano_admin_group_invites' });
+      }
+      return base;
+    },
+    create_user_attribute: async (body: any) => {
+      createdAttrCount++;
+      hasInviteAttr = true;
+      return { id: 'attr_invites', name: body.name };
+    },
+    all_user_attribute_group_values: async (attrId: string) => {
+      if (attrId === 'attr_owners') {
+        return [{ group_id: '20', value: 'u:100,g:10' }];
+      }
+      if (attrId === 'attr_scope') {
+        return [{ group_id: '10', value: 'yes' }];
+      }
+      if (attrId === 'attr_invites') {
+        return Array.from(inviteValues.entries()).map(([group_id, value]) => ({ group_id, value }));
+      }
+      return [];
+    },
+    update_user_attribute_group_value: async (groupId: string, _attrId: string, body: any) => {
+      inviteValues.set(String(groupId), String(body?.value || ''));
+      return {};
+    },
+    delete_user_attribute_group_value: async (groupId: string) => {
+      deletedGroupAttrs.push(String(groupId));
+      inviteValues.delete(String(groupId));
+      return {};
+    },
+    add_group_user: async (groupId: string, body: any) => {
+      addedMembers.push({ groupId: String(groupId), userId: String(body.user_id) });
+      return {};
+    }
+  });
+
+  const ownerCtx = makeContext(sdk, { user_id_limitation: { mode: 'exclude_privileged' } }, '100');
+
+  // 1. Default invitee_approval is 'direct': sending invite auto-creates attribute and does NOT immediately add_group_user
+  const inviteRes = await handler(ownerCtx, 'add_user_to_group', {
+    group_id: '20',
+    user_id: '300'
+  });
+  assert.equal(createdAttrCount, 1);
+  assert.equal(inviteRes.pending_invite, true);
+  assert.equal(inviteRes.invite_subroute, 'invites');
+  assert.equal(addedMembers.length, 0);
+  // Bounded pruning: exactly 10 expired groups were pruned on this write
+  assert.equal(deletedGroupAttrs.length, 10);
+
+  // 2. Invitee ('300') sees pending_invites_count = 1 and can list_my_invites
+  const inviteeCtx = makeContext(sdk, { user_id_limitation: { mode: 'exclude_privileged' } }, '300');
+  const landing = await handler(inviteeCtx, 'list_owned_groups', {});
+  assert.equal(landing.pending_invites_count, 1);
+
+  const myInvites = await handler(inviteeCtx, 'list_my_invites', {});
+  assert.equal(myInvites.invites.length, 1);
+  assert.equal(myInvites.invites[0].group_id, '20');
+
+  // 3. Invitee accepts invite -> add_group_user is called and invite is cleared
+  const acceptRes = await handler(inviteeCtx, 'respond_to_invite', {
+    group_id: '20',
+    decision: 'accept'
+  });
+  assert.equal(acceptRes.success, true);
+  assert.deepEqual(addedMembers, [{ groupId: '20', userId: '300' }]);
+  assert.equal(inviteValues.has('20'), false);
+
+  // 4. Owner sends another invite, then cancels it
+  await handler(ownerCtx, 'add_user_to_group', { group_id: '20', user_id: '300' });
+  assert.ok(inviteValues.has('20'));
+  const cancelRes = await handler(ownerCtx, 'cancel_group_invite', { group_id: '20', user_id: '300' });
+  assert.equal(cancelRes.success, true);
+  assert.equal(inviteValues.has('20'), false);
+
+  // 5. Invitee declines an invite -> add_group_user is NOT called and invite is cleared
+  await handler(ownerCtx, 'add_user_to_group', { group_id: '20', user_id: '300' });
+  const declineRes = await handler(inviteeCtx, 'respond_to_invite', {
+    group_id: '20',
+    decision: 'decline'
+  });
+  assert.equal(declineRes.success, true);
+  assert.equal(addedMembers.length, 1); // still only from step 3
+  assert.equal(inviteValues.has('20'), false);
+
+  // 6. invitee_approval: 'auto' adds immediately
+  const autoCtx = makeContext(
+    sdk,
+    { invitee_approval: 'auto', user_id_limitation: { mode: 'exclude_privileged' } },
+    '100'
+  );
+  const autoRes = await handler(autoCtx, 'add_user_to_group', { group_id: '20', user_id: '300' });
+  assert.equal(autoRes.pending_invite, false);
+  assert.equal(addedMembers.length, 2);
+});
+
+
+test('group-owners: search_candidate_users uses search_users_names / search_users with limit 25 and avoids all_users', async () => {
+  let allUsersCalled = false;
+  let searchNamesParams: any = null;
+  let searchUsersParams: any = null;
+
+  const manyUsers = Array.from({ length: 30 }, (_, idx) => ({
+    id: String(400 + idx),
+    first_name: `Alice${idx}`,
+    last_name: 'Smith',
+    display_name: `Alice${idx} Smith`,
+    email: `alice${idx}@example.com`,
+    is_disabled: false,
+    is_service_account: false,
+    role_ids: [],
+    group_ids: ['10']
+  }));
+
+  const sdk = buildMockLookerSdk({
+    all_users: async () => {
+      allUsersCalled = true;
+      return [];
+    },
+    search_users_names: async (p: any) => {
+      searchNamesParams = p;
+      return manyUsers;
+    },
+    search_users: async (p: any) => {
+      searchUsersParams = p;
+      return manyUsers;
+    }
+  });
+
+  const ctx = makeContext(sdk, { user_id_limitation: { mode: 'none' } }, '100');
+
+  // 1. Search by name uses search_users_names, caps at 25, sets has_more=true, never calls all_users
+  const res = await handler(ctx, 'search_candidate_users', {
+    group_id: '20',
+    search: 'Alice%',
+    exclude_members: true,
+    limit: 25
+  });
+  assert.equal(allUsersCalled, false);
+  assert.equal(searchNamesParams.pattern, '%Alice%');
+  assert.equal(searchNamesParams.is_disabled, false);
+  assert.equal(res.users.length, 25);
+  assert.equal(res.has_more, true);
+
+  // 2. Empty search uses search_users without all_users
+  const emptyRes = await handler(ctx, 'search_candidate_users', {
+    group_id: '20',
+    search: '',
+    exclude_members: false,
+    limit: 25
+  });
+  assert.equal(allUsersCalled, false);
+  assert.equal(searchUsersParams.is_disabled, false);
+  assert.equal(emptyRes.users.length, 25);
+  assert.equal(emptyRes.has_more, true);
 });

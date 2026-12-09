@@ -39,7 +39,21 @@ function printDeploymentPreview(config, lookerUsers, status) {
   console.log(`  • GCP Project ID:         ${config.gcp_project_id}`);
   console.log(`  • GCP Region:             ${config.gcp_region}`);
   console.log(`  • Cloud Function Name:    ${config.gcf_name}`);
+  console.log(
+    `  • Cloud Function SA:      ${status.gcfServiceAccountEmail || config.gcf_service_account} (${status.gcfServiceAccountExists ? 'Existing (reusing)' : 'New (will create)'})`
+  );
+  console.log(
+    `  • Secret IAM Scope:       Per-secret roles/secretmanager.secretAccessor (${(status.plannedSecretNames || ['GCF_HMAC_SECRET']).join(', ')})`
+  );
+  const gcfTimeout = Number.parseInt(String(config.gcf_timeout ?? 60), 10);
+  const cacheTtlMs = Number.parseInt(String(config.admin_pages_cache_duration_ms ?? 60000), 10);
+  const hasCacheHash =
+    typeof config.cache_invalidation_secret_sha256 === 'string' &&
+    config.cache_invalidation_secret_sha256.trim().length > 0;
+
   console.log(`  • Cloud Function Ingress: ${config.gcf_ingress_settings || 'all'}`);
+  console.log(`  • Cloud Function Timeout: ${Number.isFinite(gcfTimeout) && gcfTimeout > 0 ? gcfTimeout : 60}s`);
+  console.log(`  • GCF Env Vars:           ADMIN_PAGES_CACHE_DURATION_MS=${Number.isFinite(cacheTtlMs) && cacheTtlMs >= 0 ? cacheTtlMs : 60000}, CACHE_INVALIDATION_SECRET_SHA256=${hasCacheHash ? '[configured]' : '(not set)'}`);
   console.log(`  • GCS Bucket Name:        ${config.gcs_bucket_name}`);
   console.log(`  • Active GCP Account:     ${status.gcpAccount || 'Authenticated User'}`);
   
@@ -107,7 +121,8 @@ function printDeploymentPreview(config, lookerUsers, status) {
     console.log(`      ├─ NANO_ADMIN_LOOKERSDK_CLIENT_SECRET_${sanHost}: [${actionLabel}]`);
   });
   console.log(`      ├─ GCF_HMAC_SECRET:         [${status.secretHmacExists ? 'REUSED (UNTOUCHED)' : 'NEWLY CREATED'}]`);
-  console.log(`      └─ Secret Accessor Role:    [GRANT ACCESS TO DEFAULT GCP COMPUTE SERVICE ACCOUNT]`);
+  const targetSaLabel = status.gcfServiceAccountEmail || config.gcf_service_account || 'CLOUD FUNCTION SERVICE ACCOUNT';
+  console.log(`      └─ Secret Accessor Role:    [GRANT ACCESS TO ${targetSaLabel}]`);
   console.log(`  [ ] GCP Project IAM Setup:`);
   console.log(`      └─ Cloud Build Builder Role: [GRANT roles/cloudbuild.builds.builder TO DEFAULT COMPUTE SERVICE ACCOUNT]`);
   console.log(`  [ ] Looker Project & Model Provisioning ('nano_admin'):`);
@@ -133,7 +148,7 @@ function printDeploymentPreview(config, lookerUsers, status) {
     if (inst.auth_mode === 'oauth') {
       console.log(`      ${branchChar} [Instance ${idx + 1}] OAuth Client ('nano_admin_oauth_client'): [REGISTER / VERIFY REDIRECT URI]`);
     } else {
-      console.log(`      ${branchChar} [Instance ${idx + 1}] User Attribute ('nano_admin_admin_extension_nano_admin_challenge'): [CREATE / VERIFY DOMAIN ALLOWLIST]`);
+      console.log(`      ${branchChar} [Instance ${idx + 1}] User Attribute ('nano_admin_admin_extension_nano_admin_challenge'): [CREATE OR UPDATE]`);
     }
   });
   console.log(`  [ ] Upload Extension Assets to GCS:`);

@@ -1,3 +1,4 @@
+import { isRoleAdmin } from '../../../../auth_utils';
 import {
   NormalizedUserManagementParameters,
   ResolvedScopeContext,
@@ -107,7 +108,7 @@ export async function evaluateRolesForTargetUser(
 ): Promise<EvaluatedRoleInfo[]> {
   const sdk = context.sdk;
   const [allRoles, targetUser, adminUser] = await Promise.all([
-    sdk.ok(sdk.all_roles({})),
+    sdk.ok(sdk.all_roles({ fields: 'id,name,permission_set,model_set' })),
     sdk.ok(sdk.user(targetUserId, 'id,role_ids,group_ids')),
     sdk.ok(sdk.user(context.userId, 'id,role_ids,group_ids'))
   ]);
@@ -174,77 +175,84 @@ export async function evaluateRolesForTargetUser(
   return evaluated;
 }
 
-export function isRoleAdmin(role: any): boolean {
-  if (!role) return false;
-  if (String(role.name || '').trim().toLowerCase() === 'admin') return true;
-  if (role.permission_set?.all_access === true || role.permission_set?.unlimited === true) return true;
-  const perms: string[] = Array.isArray(role.permission_set?.permissions)
-    ? role.permission_set.permissions
-    : [];
-  return perms.includes('administer');
+export { isRoleAdmin };
+
+export interface AdminCapabilities {
+  hasAllPermissionsAndModels: boolean;
+  allModelPermissions: Set<string>;
+  modelsByPermission: Map<string, Set<string>>;
 }
 
-function computeEffectiveCapabilities(
+export function computeEffectiveCapabilities(
   allRoles: any[],
   effectiveRoleIds: Set<string>
-): {
-  hasAllPermissions: boolean;
-  hasAllModels: boolean;
-  permissions: Set<string>;
-  models: Set<string>;
-} {
-  let hasAllPermissions = false;
-  let hasAllModels = false;
-  const permissions = new Set<string>();
-  const models = new Set<string>();
+): AdminCapabilities {
+  let hasAllPermissionsAndModels = false;
+  const allModelPermissions = new Set<string>();
+  const modelsByPermission = new Map<string, Set<string>>();
 
   for (const role of allRoles) {
     if (!effectiveRoleIds.has(String(role.id))) continue;
 
     if (isRoleAdmin(role)) {
-      hasAllPermissions = true;
-      hasAllModels = true;
+      hasAllPermissionsAndModels = true;
+      continue;
     }
-    if (role.model_set?.all_access === true || role.model_set?.unlimited === true) {
-      hasAllModels = true;
-    }
-    for (const p of role.permission_set?.permissions || []) {
-      permissions.add(String(p));
-    }
-    for (const m of role.model_set?.models || []) {
-      models.add(String(m));
-    }
-  }
 
-  return { hasAllPermissions, hasAllModels, permissions, models };
-}
+    const rolePerms: string[] = Array.isArray(role.permission_set?.permissions)
+      ? role.permission_set.permissions.map((p: any) => String(p))
+      : [];
+    const roleModelAllAccess = Boolean(role.model_set?.all_access || role.model_set?.unlimited);
+    const roleModels: string[] = Array.isArray(role.model_set?.models)
+      ? role.model_set.models.map((m: any) => String(m))
+      : [];
 
-function isRoleSubsetOfAdmin(
-  rolePermissions: string[],
-  roleModels: string[],
-  roleModelAllAccess: boolean,
-  adminCaps: {
-    hasAllPermissions: boolean;
-    hasAllModels: boolean;
-    permissions: Set<string>;
-    models: Set<string>;
-  }
-): boolean {
-  if (!adminCaps.hasAllPermissions) {
-    for (const p of rolePermissions) {
-      if (!adminCaps.permissions.has(p)) {
-        return false;
+    for (const perm of rolePerms) {
+      if (roleModelAllAccess) {
+        allModelPermissions.add(perm);
+        continue;
+      }
+
+      let allowedModels = modelsByPermission.get(perm);
+      if (!allowedModels) {
+        allowedModels = new Set<string>();
+        modelsByPermission.set(perm, allowedModels);
+      }
+      for (const model of roleModels) {
+        allowedModels.add(model);
       }
     }
   }
 
-  if (roleModelAllAccess && !adminCaps.hasAllModels) {
-    return false;
+  return { hasAllPermissionsAndModels, allModelPermissions, modelsByPermission };
+}
+
+export function isRoleSubsetOfAdmin(
+  rolePermissions: string[],
+  roleModels: string[],
+  roleModelAllAccess: boolean,
+  adminCaps: AdminCapabilities
+): boolean {
+  if (adminCaps.hasAllPermissionsAndModels) {
+    return true;
   }
 
-  if (!adminCaps.hasAllModels) {
-    for (const m of roleModels) {
-      if (!adminCaps.models.has(m)) {
+  for (const perm of rolePermissions) {
+    if (adminCaps.allModelPermissions.has(perm)) {
+      continue;
+    }
+
+    if (roleModelAllAccess) {
+      return false;
+    }
+
+    const adminModelsForPerm = adminCaps.modelsByPermission.get(perm);
+    if (!adminModelsForPerm) {
+      return false;
+    }
+
+    for (const model of roleModels) {
+      if (!adminModelsForPerm.has(model)) {
         return false;
       }
     }
@@ -253,7 +261,7 @@ function isRoleSubsetOfAdmin(
   return true;
 }
 
-async function resolveEffectiveRoleIdsForUser(
+export async function resolveEffectiveRoleIdsForUser(
   sdk: any,
   userId: string,
   userObj: any,
@@ -270,7 +278,7 @@ async function resolveEffectiveRoleIdsForUser(
 
   if (typeof sdk.user_roles === 'function') {
     try {
-      const apiRoles = await sdk.ok(sdk.user_roles({ user_id: userId }));
+      const apiRoles = await sdk.ok(sdk.user_roles({ user_id: userId, fields: 'id' }));
       for (const r of apiRoles || []) {
         if (r.id !== undefined && r.id !== null) {
           effectiveIds.add(String(r.id));
@@ -284,7 +292,7 @@ async function resolveEffectiveRoleIdsForUser(
   return effectiveIds;
 }
 
-async function fetchGroupRolesMap(
+export async function fetchGroupRolesMap(
   sdk: any,
   allRoles: any[]
 ): Promise<{
@@ -295,28 +303,33 @@ async function fetchGroupRolesMap(
   const roleIdsByGroupId = new Map<string, string[]>();
 
   if (typeof sdk.role_groups === 'function') {
-    for (const role of allRoles) {
-      const roleId = String(role.id);
-      try {
-        const groups = await sdk.ok(sdk.role_groups(roleId, 'id,name'));
-        const list = (groups || []).map((g: any) => ({
-          id: String(g.id),
-          name: String(g.name || `Group ${g.id}`)
-        }));
-        groupsByRoleId.set(roleId, list);
-        for (const g of list) {
-          if (!roleIdsByGroupId.has(g.id)) {
-            roleIdsByGroupId.set(g.id, []);
-          }
-          roleIdsByGroupId.get(g.id)!.push(roleId);
+    const roleGroupResults = await Promise.all(
+      allRoles.map(async (role) => {
+        const roleId = String(role.id);
+        try {
+          const groups = await sdk.ok(sdk.role_groups(roleId, 'id,name'));
+          return { roleId, groups: groups || [] };
+        } catch {
+          return { roleId, groups: [] };
         }
-      } catch (err) {
-        // Ignore individual role_groups failure
+      })
+    );
+    for (const { roleId, groups } of roleGroupResults) {
+      const list = groups.map((g: any) => ({
+        id: String(g.id),
+        name: String(g.name || `Group ${g.id}`)
+      }));
+      groupsByRoleId.set(roleId, list);
+      for (const g of list) {
+        if (!roleIdsByGroupId.has(g.id)) {
+          roleIdsByGroupId.set(g.id, []);
+        }
+        roleIdsByGroupId.get(g.id)!.push(roleId);
       }
     }
   } else if (typeof sdk.search_groups_with_hierarchy === 'function') {
     try {
-      const hierarchy = await sdk.ok(sdk.search_groups_with_hierarchy({}));
+      const hierarchy = await sdk.ok(sdk.search_groups_with_hierarchy({ fields: 'id,name,role_ids' }));
       for (const g of hierarchy || []) {
         const gid = String(g.id);
         const gName = String(g.name || `Group ${gid}`);

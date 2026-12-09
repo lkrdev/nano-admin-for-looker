@@ -117,6 +117,7 @@ export const App: React.FC<AppProps> = ({ extensionSDK }) => {
   const [loading, setLoading] = useState(true);
   const [gcfStatus, setGcfStatus] = useState<'idle' | 'checking' | 'connected' | 'offline' | 'auth_error' | 'other_error' | 'error'>('idle');
   const [workflows, setWorkflows] = useState<any[]>([]);
+  const [workflowsLoaded, setWorkflowsLoaded] = useState<boolean>(false);
   const [indexFileLoaded, setIndexFileLoaded] = useState<boolean>(true);
   const [indexParseError, setIndexParseError] = useState<string | null>(null);
   const [activeWorkflowId, setActiveWorkflowId] = useState<string | null>(null);
@@ -488,7 +489,26 @@ export const App: React.FC<AppProps> = ({ extensionSDK }) => {
             <h2 style={{ fontSize: '20px', fontWeight: '600', marginBottom: '16px' }}>Available Actions</h2>
             
             {availableWorkflows.length === 0 ? (
-              indexParseError ? (
+              !workflowsLoaded && (gcfStatus === 'checking' || gcfStatus === 'idle') ? (
+                <div className="card" style={{ padding: '36px 24px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
+                  <div className="spinner"></div>
+                  <p style={{ margin: 0, color: 'var(--text-muted)', fontSize: '14px' }}>
+                    Loading workflows from <code>index.md</code>...
+                  </p>
+                </div>
+              ) : !workflowsLoaded && isGcfError ? (
+                <div className="card" style={{ padding: '28px 24px', borderLeft: '4px solid #ea4335', background: '#ffffff' }}>
+                  <h3 style={{ margin: '0 0 8px 0', fontSize: '18px', fontWeight: '600', color: '#ea4335' }}>
+                    Unable to Load Workflows
+                  </h3>
+                  <p style={{ margin: '0 0 16px 0', color: '#374151', fontSize: '14px', lineHeight: '1.5' }}>
+                    Could not load <code>index.md</code> from the backend service ({gcfStatus}). Please check your connection or retry.
+                  </p>
+                  <button className="btn btn-primary" onClick={fetchUserAndWorkflows}>
+                    Retry
+                  </button>
+                </div>
+              ) : indexParseError ? (
                 <div className="card" style={{ padding: '28px 24px', borderLeft: '4px solid #ea4335', background: '#ffffff' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px' }}>
                     <span style={{ fontSize: '24px' }}>⚠️</span>
@@ -745,7 +765,10 @@ export const App: React.FC<AppProps> = ({ extensionSDK }) => {
                               <div>
                                 <strong style={{ fontSize: '13px', color: '#0f172a' }}>{wf.label}</strong>
                                 <span style={{ fontSize: '11px', color: '#64748b', display: 'block' }}>
-                                  ID: <code>{wf.id}</code> | Template: <code>{wf.template}</code>
+                                  ID: <code>{wf.id}</code>
+                                  {wf.template ? (
+                                    <> | Template: <code>{wf.template}</code></>
+                                  ) : null}
                                 </span>
                               </div>
                               <span style={{ fontSize: '11px', background: '#e0f2fe', color: '#0369a1', padding: '2px 8px', borderRadius: '12px' }}>
@@ -1170,6 +1193,7 @@ export const App: React.FC<AppProps> = ({ extensionSDK }) => {
       if (data.workflows) {
         setWorkflows(data.workflows);
       }
+      setWorkflowsLoaded(true);
       addLog(`Backend responded successfully: Loaded ${data.workflows?.length || 0} workflows.`);
     } catch (error: any) {
       console.error(error);
@@ -1212,7 +1236,8 @@ export const App: React.FC<AppProps> = ({ extensionSDK }) => {
 
       if (!response.ok) {
         const errData = typeof response.body === 'object' ? response.body : {};
-        const message = errData?.error || errData?.message || `HTTP Error: ${response.status}`;
+        const baseMsg = errData?.error || errData?.message || `HTTP Error: ${response.status}`;
+        const message = errData?.details ? `${baseMsg}: ${errData.details}` : baseMsg;
         const err = new Error(message);
         (err as any).status = response.status;
         (err as any).details = errData;

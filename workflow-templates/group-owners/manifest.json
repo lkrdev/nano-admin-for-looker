@@ -14,6 +14,22 @@
       "default": true,
       "description": "When true, owners of a parent group can also view and manage its descendant child subgroups"
     },
+    "invitee_approval": {
+      "type": "string",
+      "enum": ["direct", "auto"],
+      "default": "direct",
+      "description": "When 'direct' (default), adding a user creates a pending invite that the invitee must accept; when 'auto', owners add users immediately"
+    },
+    "invite_attribute_name": {
+      "type": "string",
+      "default": "nano_admin_group_invites",
+      "description": "Looker User Attribute set on target groups storing pending membership invites in 'u:<id>@<epochMs>' format"
+    },
+    "invite_expiration_hours": {
+      "type": "number",
+      "default": 168,
+      "description": "Hours before a pending group membership invite expires (default 168 hours / 7 days)"
+    },
     "user_id_limitation": {
       "type": "object",
       "description": "Limitation enforcing which users can be discovered and added to owned groups or assigned as group owners",
@@ -27,8 +43,8 @@
             "scope_groups",
             "self"
           ],
-          "default": "exclude_privileged",
-          "description": "'exclude_privileged' (default) allows all users except Looker Admins and Service Accounts; 'none' allows all users; 'scope_groups_minus_privileged' restricts to active scope groups excluding Looker Admins and Service Accounts; 'scope_groups' restricts to active scope groups; 'self' restricts to the invoking user"
+          "default": "scope_groups_minus_privileged",
+          "description": "'scope_groups_minus_privileged' (default) restricts to active scope groups excluding Looker Admins and Service Accounts; 'exclude_privileged' allows all users except Looker Admins and Service Accounts; 'none' allows all users; 'scope_groups' restricts to active scope groups; 'self' restricts to the invoking user"
         },
         "attribute_name": {
           "type": "string",

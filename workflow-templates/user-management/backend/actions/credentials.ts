@@ -15,7 +15,12 @@ export async function getUserCredentialsAction(
   assertTargetUserInScope(targetUserId, scope);
 
   const sdk = context.sdk;
-  const user = await sdk.ok(sdk.user(targetUserId));
+  const user = await sdk.ok(
+    sdk.user(
+      targetUserId,
+      'id,email,credentials_email,credentials_totp,credentials_saml,credentials_oidc,credentials_google,credentials_ldap,credentials_looker_openid'
+    )
+  );
 
   let emailCreds: any = user?.credentials_email || null;
   if (!emailCreds && typeof sdk.user_credentials_email === 'function') {
@@ -120,7 +125,7 @@ export async function createEmailCredentialsAction(
   const targetUserId = String(payload?.user_id || '').trim();
   assertTargetUserInScope(targetUserId, scope);
 
-  const user = await context.sdk.ok(context.sdk.user(targetUserId));
+  const user = await context.sdk.ok(context.sdk.user(targetUserId, 'id,email'));
   const existingEmail = String(user?.email || '').trim();
   const requestedEmail = String(payload?.email || existingEmail).trim();
 
@@ -129,12 +134,11 @@ export async function createEmailCredentialsAction(
   }
 
   if (
-    existingEmail &&
-    existingEmail.toLowerCase() !== requestedEmail.toLowerCase() &&
-    !params.profile.allow_update_email
+    !params.profile.allow_update_email &&
+    (!existingEmail || existingEmail.toLowerCase() !== requestedEmail.toLowerCase())
   ) {
     throw new Error(
-      '403 Forbidden: Changing an existing user\'s email address is not permitted for this workflow.'
+      '403 Forbidden: Setting or changing a user\'s email address is not permitted when allow_update_email is disabled.'
     );
   }
 
@@ -158,6 +162,11 @@ export async function deleteEmailCredentialsAction(
 ): Promise<any> {
   if (!params.credentials.allow_email_credentials) {
     throw new Error('403 Forbidden: Managing email credentials is not permitted for this workflow.');
+  }
+  if (!params.profile.allow_update_email) {
+    throw new Error(
+      '403 Forbidden: Deleting email credentials is not permitted when allow_update_email is disabled.'
+    );
   }
 
   const targetUserId = String(payload?.user_id || '').trim();

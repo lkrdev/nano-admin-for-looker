@@ -12,24 +12,176 @@ const HMAC_SECRET: string = process.env.GCF_HMAC_SECRET;
 
 export type ChallengeVerificationResult = 'valid' | 'expired' | 'invalid' | 'missing';
 
+const GLOBAL_RATE_LIMIT_WINDOW_MS = 60_000; // 1 minute
+const PER_CLIENT_RATE_LIMIT_WINDOW_MS = 300_000; // 5 minutes
+const RATE_LIMIT_SWEEP_INTERVAL_MS = 60_000;
+const RATE_LIMIT_SWEEP_THRESHOLD = 1_000;
+export const MAX_RATE_LIMIT_ENTRIES = 10_000;
+const MAX_RATE_LIMIT_KEY_LENGTH = 256;
+
+function parsePositiveIntEnv(envName: string, fallback: number): number {
+  const raw = process.env[envName];
+  if (!raw) return fallback;
+  const parsed = parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 const refreshLimits = new Map<string, { count: number; resetTime: number }>();
+const refundedChallengeTokens = new Set<string>();
+let lastRateLimitSweepAt = 0;
 
-export function checkRateLimit(userId: string): boolean {
-  const now = Date.now();
-  const limit = refreshLimits.get(userId);
+export function clearRateLimitsForTest(): void {
+  refreshLimits.clear();
+  refundedChallengeTokens.clear();
+  lastRateLimitSweepAt = 0;
+}
 
-  if (!limit || now > limit.resetTime) {
-    // Limit: 10 refreshes per 10 seconds
-    refreshLimits.set(userId, { count: 1, resetTime: now + 10000 });
-    return true;
+export function getRateLimitMapSizeForTest(): number {
+  return refreshLimits.size;
+}
+
+function sweepExpiredRateLimits(now: number): void {
+  lastRateLimitSweepAt = now;
+  for (const [key, entry] of refreshLimits.entries()) {
+    if (now > entry.resetTime) {
+      refreshLimits.delete(key);
+    }
   }
+}
 
-  if (limit.count >= 10) {
+function canConsumeRateLimit(
+  key: string,
+  maxRequests: number,
+  now: number
+): boolean {
+  if (!key || key.length > MAX_RATE_LIMIT_KEY_LENGTH) {
     return false;
   }
 
+  if (
+    refreshLimits.size >= RATE_LIMIT_SWEEP_THRESHOLD &&
+    now - lastRateLimitSweepAt >= RATE_LIMIT_SWEEP_INTERVAL_MS
+  ) {
+    sweepExpiredRateLimits(now);
+  }
+
+  const limit = refreshLimits.get(key);
+  if (!limit || now > limit.resetTime) {
+    if (!limit && refreshLimits.size >= MAX_RATE_LIMIT_ENTRIES) {
+      if (now - lastRateLimitSweepAt >= RATE_LIMIT_SWEEP_INTERVAL_MS) {
+        sweepExpiredRateLimits(now);
+      }
+      if (refreshLimits.size >= MAX_RATE_LIMIT_ENTRIES) {
+        return false;
+      }
+    }
+    return maxRequests >= 1;
+  }
+
+  return limit.count < maxRequests;
+}
+
+function consumeRateLimit(key: string, windowMs: number, now: number): void {
+  const limit = refreshLimits.get(key);
+  if (!limit || now > limit.resetTime) {
+    refreshLimits.set(key, { count: 1, resetTime: now + windowMs });
+    return;
+  }
   limit.count++;
+}
+
+export function checkRateLimit(
+  userId: string,
+  maxRequests: number = 10,
+  windowMs: number = PER_CLIENT_RATE_LIMIT_WINDOW_MS
+): boolean {
+  const now = Date.now();
+  if (!canConsumeRateLimit(userId, maxRequests, now)) {
+    return false;
+  }
+  consumeRateLimit(userId, windowMs, now);
   return true;
+}
+
+/**
+ * Enforces layered rate limits on unauthenticated/failed challenge refreshes only:
+ * 1. Global budget: max 100 refreshes per 1 minute (override: CHALLENGE_GLOBAL_RATE_LIMIT_PER_MIN)
+ * 2. Per-IP budget: max 10 refreshes per 5 minutes (override: CHALLENGE_IP_RATE_LIMIT_PER_5MIN)
+ * 3. Per-user-and-host budget: max 10 refreshes per 5 minutes (override: CHALLENGE_USER_RATE_LIMIT_PER_5MIN)
+ *
+ * Evaluates all buckets before incrementing any counter so rejected requests from a
+ * rate-limited IP or user never consume global budget.
+ */
+export function checkChallengeRefreshRateLimits(
+  instanceHost: string,
+  userId: string,
+  clientIp?: string
+): boolean {
+  const globalMax = parsePositiveIntEnv('CHALLENGE_GLOBAL_RATE_LIMIT_PER_MIN', 100);
+  const ipMax = parsePositiveIntEnv('CHALLENGE_IP_RATE_LIMIT_PER_5MIN', 10);
+  const userMax = parsePositiveIntEnv('CHALLENGE_USER_RATE_LIMIT_PER_5MIN', 10);
+
+  const buckets: Array<{ key: string; max: number; windowMs: number }> = [
+    { key: `${instanceHost}_${userId}`, max: userMax, windowMs: PER_CLIENT_RATE_LIMIT_WINDOW_MS }
+  ];
+  if (clientIp) {
+    buckets.push({ key: `ip:${clientIp}`, max: ipMax, windowMs: PER_CLIENT_RATE_LIMIT_WINDOW_MS });
+  }
+  buckets.push({ key: '__global_refresh__', max: globalMax, windowMs: GLOBAL_RATE_LIMIT_WINDOW_MS });
+
+  const now = Date.now();
+  for (const bucket of buckets) {
+    if (!canConsumeRateLimit(bucket.key, bucket.max, now)) {
+      return false;
+    }
+  }
+  for (const bucket of buckets) {
+    consumeRateLimit(bucket.key, bucket.windowMs, now);
+  }
+  return true;
+}
+
+/**
+ * Refunds one slot from the global and per-IP unauthenticated challenge-refresh
+ * budgets when a freshly issued challenge token succeeds authentication, so high
+ * volumes of legitimate 2-step serverProxy logins do not exhaust the failure budget.
+ */
+function canonicalizeChallengeToken(rawToken: string): string {
+  const trimmed = String(rawToken || '').trim();
+  if (!trimmed) return '';
+  const withoutPrefix = trimmed.replace(/^looker-attribute-challenge\s+/i, '').trim();
+  return withoutPrefix.toLowerCase();
+}
+
+export function releaseChallengeRefreshSlot(token: string, clientIp?: string): void {
+  const canonical = canonicalizeChallengeToken(token);
+  if (!canonical) return;
+  const tokenHash = hashForLog(canonical);
+  if (refundedChallengeTokens.has(tokenHash)) {
+    return;
+  }
+  if (refundedChallengeTokens.size >= RATE_LIMIT_SWEEP_THRESHOLD) {
+    const oldest = refundedChallengeTokens.values().next().value;
+    if (oldest) {
+      refundedChallengeTokens.delete(oldest);
+    }
+  }
+  refundedChallengeTokens.add(tokenHash);
+
+  decrementRateLimitCount('__global_refresh__');
+  if (clientIp) {
+    decrementRateLimitCount(`ip:${clientIp}`);
+  }
+}
+
+function decrementRateLimitCount(key: string): void {
+  const entry = refreshLimits.get(key);
+  if (!entry) return;
+  if (entry.count <= 1) {
+    refreshLimits.delete(key);
+  } else {
+    entry.count--;
+  }
 }
 
 export function generateChallengeToken(instanceHost: string, userId: string): string {
@@ -130,8 +282,8 @@ export async function getChallengeAttributeId(sdk: LookerBackendSDK | any, insta
       const logHost = formatHostForLog(cacheKey) || 'instance';
       // Pull attribute's domain whitelist and value_is_hidden to verify and enforce security
       const fullAttr = await sdk.ok(sdk.user_attribute(attr.id));
-      if (!fullAttr.value_is_hidden) {
-        console.warn(`⚠️ Security warning: Looker User Attribute "${fullAttr.name}" on ${logHost} is NOT marked as hidden! Enforcing value_is_hidden: true...`);
+      if (!fullAttr.value_is_hidden || fullAttr.user_can_view === true || fullAttr.user_can_edit === true) {
+        console.warn(`⚠️ Security warning: Looker User Attribute "${fullAttr.name}" on ${logHost} has insecure visibility/edit flags (value_is_hidden=${fullAttr.value_is_hidden}, user_can_view=${fullAttr.user_can_view}, user_can_edit=${fullAttr.user_can_edit}). Enforcing hidden, non-viewable, non-editable...`);
         if (typeof sdk.update_user_attribute === 'function') {
           const updatedAttr = await sdk.ok(
             sdk.update_user_attribute(attr.id, {
@@ -139,6 +291,7 @@ export async function getChallengeAttributeId(sdk: LookerBackendSDK | any, insta
               label: fullAttr.label || 'Nano Admin Challenge',
               type: fullAttr.type || 'string',
               value_is_hidden: true,
+              user_can_view: false,
               user_can_edit: false,
               hidden_value_domain_whitelist: fullAttr.hidden_value_domain_whitelist
             })

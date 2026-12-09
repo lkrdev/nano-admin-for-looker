@@ -39,11 +39,13 @@ export interface AllowedAttributeRule {
   name: string;
   rule: AttributeValueRuleType;
   values?: string[];
+  allow_delete?: boolean;
 }
 
 export interface UserAttributesParameters {
   allow_view: boolean;
   allow_edit: boolean;
+  allow_delete: boolean;
   blocked_attributes: string[];
   allowed_attributes: AllowedAttributeRule[];
   allow_all_non_blocked: boolean;
@@ -63,6 +65,7 @@ export interface NormalizedUserManagementParameters {
   user_id_limitation: {
     mode: UserIdLimitationMode;
     attribute_name: string;
+    include_subgroups: boolean;
   };
   profile: ProfileParameters;
   credentials: CredentialsParameters;
@@ -103,6 +106,8 @@ export interface ResolvedScopeContext {
   adminActiveScopeGroupIds: string[];
   manageableGroups: ManageableGroupNode[];
   manageableGroupIdsSet: Set<string>;
+  blockedGroupReasons?: Map<string, string>;
+  groupNameMap?: Map<string, string>;
 }
 
 export function normalizeParameters(rawParams: Record<string, any> = {}): NormalizedUserManagementParameters {
@@ -117,6 +122,8 @@ export function normalizeParameters(rawParams: Record<string, any> = {}): Normal
       ? rawMode
       : 'scope_groups_minus_privileged';
   const attributeName = String(rawLimitation.attribute_name || 'nano_admin_is_workflow_scope_group').trim();
+  const includeSubgroups =
+    rawLimitation.include_subgroups !== undefined ? Boolean(rawLimitation.include_subgroups) : true;
 
   const rawProfile = rawParams.profile || {};
   const profile: ProfileParameters = {
@@ -166,7 +173,7 @@ export function normalizeParameters(rawParams: Record<string, any> = {}): Normal
       if (trimmed === '*') {
         allowAllNonBlocked = true;
       } else if (trimmed) {
-        parsedAllowedRules.push({ name: trimmed, rule: 'any' });
+        parsedAllowedRules.push({ name: trimmed, rule: 'any', allow_delete: true });
       }
     } else if (entry && typeof entry === 'object' && entry.name) {
       const name = String(entry.name).trim();
@@ -183,7 +190,12 @@ export function normalizeParameters(rawParams: Record<string, any> = {}): Normal
         const values = Array.isArray(entry.values)
           ? entry.values.map((v: any) => String(v))
           : undefined;
-        parsedAllowedRules.push({ name, rule, values });
+        parsedAllowedRules.push({
+          name,
+          rule,
+          values,
+          allow_delete: Boolean(entry.allow_delete)
+        });
       }
     }
   }
@@ -191,6 +203,7 @@ export function normalizeParameters(rawParams: Record<string, any> = {}): Normal
   const user_attributes: UserAttributesParameters = {
     allow_view: rawAttrs.allow_view !== undefined ? Boolean(rawAttrs.allow_view) : true,
     allow_edit: Boolean(rawAttrs.allow_edit),
+    allow_delete: Boolean(rawAttrs.allow_delete),
     blocked_attributes: blockedAttributes,
     allowed_attributes: parsedAllowedRules,
     allow_all_non_blocked: allowAllNonBlocked
@@ -211,7 +224,8 @@ export function normalizeParameters(rawParams: Record<string, any> = {}): Normal
   return {
     user_id_limitation: {
       mode: normalizedMode,
-      attribute_name: attributeName
+      attribute_name: attributeName,
+      include_subgroups: includeSubgroups
     },
     profile,
     credentials,

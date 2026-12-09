@@ -1,8 +1,13 @@
 import * as ff from '@google-cloud/functions-framework';
 import cors from 'cors';
 import { authenticateRequestAsync } from './auth';
-import { checkRateLimit, refreshChallenge } from './challenge';
+import {
+  checkChallengeRefreshRateLimits,
+  refreshChallenge,
+  releaseChallengeRefreshSlot
+} from './challenge';
 import { handleOAuthAuthorize, handleOAuthTokenExchange } from './oauth';
+import { handleCacheInvalidation } from './cache_invalidation';
 import { actionRegistry } from './actions/registry';
 import { initLookerBackendSDK, LookerBackendSDK, wrapLookerSDKWithLogging, formatHostForLog } from './looker_logging_sdk';
 
@@ -11,7 +16,7 @@ const corsHandler = cors({
   origin: true, // Allow all origins for dev, or configure specifically in production
   methods: ['GET', 'POST', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Nano-Admin-Challenge', 'X-Looker-User-ID', 'X-Looker-Instance-Host', 'X-Looker-Host'],
-  credentials: true
+  credentials: false // Auth uses explicit headers (Authorization), never cookies or ambient credentials
 });
 
 import { ApiSettings } from '@looker/sdk-rtl';
@@ -115,6 +120,10 @@ ff.http('nanoAdminBackend', (req: ff.Request, res: ff.Response) => {
       await handleOAuthTokenExchange(req, res);
       return;
     }
+    if (requestPath.endsWith('/cache/invalidate')) {
+      handleCacheInvalidation(req, res);
+      return;
+    }
 
     if (req.method !== 'POST') {
       res.status(405).json({ error: 'Method Not Allowed' });
@@ -122,7 +131,7 @@ ff.http('nanoAdminBackend', (req: ff.Request, res: ff.Response) => {
     }
 
     // 1. Perform Authentication
-    const { trustedInstanceHost, trustedUserId, status, tokenAgeMs, authMode } = await authenticateRequestAsync(req);
+    const { trustedInstanceHost, trustedUserId, status, tokenAgeMs, authMode, challengeToken } = await authenticateRequestAsync(req);
     const userId = trustedUserId;
 
     if (status === 'forbidden') {
@@ -175,10 +184,7 @@ ff.http('nanoAdminBackend', (req: ff.Request, res: ff.Response) => {
         return;
       }
 
-      const rateLimitKey = (trustedInstanceHost && userId)
-        ? `${trustedInstanceHost}_${userId}`
-        : (req.ip || 'global');
-      const allowed = checkRateLimit(rateLimitKey);
+      const allowed = checkChallengeRefreshRateLimits(trustedInstanceHost, userId, req.ip);
       if (!allowed) {
         console.warn(`Rate limit exceeded for client: ${formatHostForLog(trustedInstanceHost)}_${userId}`);
         res.status(429).json({ error: 'too_many_requests', message: 'Rate limit exceeded. Please try again later.' });
@@ -201,7 +207,12 @@ ff.http('nanoAdminBackend', (req: ff.Request, res: ff.Response) => {
       return;
     }
 
-    // Status is 'valid': Perform asynchronous sliding refresh if challenge token is older than 1 hour
+    // Status is 'valid': If this was a newly provisioned challenge (<=10s old), refund the global/IP slot
+    if (authMode !== 'oauth' && tokenAgeMs !== undefined && tokenAgeMs <= 10_000) {
+      releaseChallengeRefreshSlot(challengeToken || String(req.headers['authorization'] || ''), req.ip);
+    }
+
+    // Perform asynchronous sliding refresh if challenge token is older than 1 hour
     const SLIDING_REFRESH_THRESHOLD_MS = 1 * 60 * 60 * 1000; // 1 hour
     if (authMode !== 'oauth' && tokenAgeMs !== undefined && tokenAgeMs > SLIDING_REFRESH_THRESHOLD_MS) {
       if (checkSlidingRefreshCooldown(trustedInstanceHost, userId)) {

@@ -6,8 +6,28 @@ import { LookerBackendSDK } from './looker_logging_sdk';
 
 const cachedWorkflowsByHost = new Map<string, { data: any; expiration: number }>();
 
-export function clearWorkflowCache(): void {
+const DEFAULT_WORKFLOW_CACHE_DURATION_MS = 60_000;
+
+export function getWorkflowCacheDurationMs(): number {
+  const raw = process.env.ADMIN_PAGES_CACHE_DURATION_MS;
+  if (raw === undefined || raw === null || raw.trim() === '') {
+    return DEFAULT_WORKFLOW_CACHE_DURATION_MS;
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_WORKFLOW_CACHE_DURATION_MS;
+  }
+  return parsed;
+}
+
+export function clearWorkflowCache(instanceHost?: string): number {
+  if (instanceHost && instanceHost.trim()) {
+    const cacheKey = instanceHost.trim().toLowerCase();
+    return cachedWorkflowsByHost.delete(cacheKey) ? 1 : 0;
+  }
+  const size = cachedWorkflowsByHost.size;
   cachedWorkflowsByHost.clear();
+  return size;
 }
 
 export function setCachedWorkflows(instanceHost: string, data: any, durationMs: number = 60000): void {
@@ -86,7 +106,7 @@ export function resolveAuthorizedGroups(
 }
 
 export async function getWorkflows(sdk: LookerBackendSDK | any, instanceHost?: string): Promise<any> {
-  const cacheDurationMs = parseInt(process.env.ADMIN_PAGES_CACHE_DURATION_MS || '0', 10);
+  const cacheDurationMs = getWorkflowCacheDurationMs();
   const now = Date.now();
   const cacheKey = instanceHost
     ? instanceHost.trim().toLowerCase()
@@ -111,13 +131,13 @@ export async function getWorkflows(sdk: LookerBackendSDK | any, instanceHost?: s
       indexFileLoaded: true,
       parseError: parseError || null
     };
-    cachedWorkflowsByHost.set(cacheKey, { data: result, expiration: now + cacheDurationMs });
+    if (cacheDurationMs > 0) {
+      cachedWorkflowsByHost.set(cacheKey, { data: result, expiration: now + cacheDurationMs });
+    }
     return result;
   } catch (err: any) {
     console.warn('Failed to load index.md from project nano_admin:', err.message || err);
-    const fallback = { workflows: [], indexFileLoaded: false, parseError: null };
-    cachedWorkflowsByHost.set(cacheKey, { data: fallback, expiration: now + cacheDurationMs });
-    return fallback;
+    return { workflows: [], indexFileLoaded: false, parseError: null };
   }
 }
 
@@ -153,27 +173,25 @@ export async function isUserAuthorized(
  * When includeSubgroups is true, also includes users belonging to descendant child groups.
  * Returns an array of string user IDs.
  */
-export async function getScopeGroupUserIds(
+export async function getScopeGroupIds(
   sdk: any,
   userId: string,
   attributeName: string = 'nano_admin_is_workflow_scope_group',
-  includeSubgroups: boolean = false
+  includeSubgroups: boolean = true
 ): Promise<string[]> {
-  console.log(`Resolving scope group user IDs for user ${userId} with attribute "${attributeName}"...`);
-
   const userGroupIds = await getUserGroups(sdk, userId);
   if (!userGroupIds || userGroupIds.length === 0) {
     return [];
   }
 
-  const allAttributes = await sdk.ok(sdk.all_user_attributes({}));
+  const allAttributes = await sdk.ok(sdk.all_user_attributes({ fields: 'id,name' }));
   const targetAttr = (allAttributes || []).find((attr: any) => attr.name === attributeName);
   if (!targetAttr) {
     console.warn(`User attribute "${attributeName}" not found in Looker instance.`);
     return [];
   }
 
-  const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(targetAttr.id));
+  const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(targetAttr.id, 'group_id,value'));
 
   const matchingGroupIds = (groupValues || [])
     .filter((gv: any) => String(gv.value || '').trim().toLowerCase() === 'yes')
@@ -188,7 +206,7 @@ export async function getScopeGroupUserIds(
 
   if (includeSubgroups && typeof sdk.search_groups_with_hierarchy === 'function') {
     try {
-      const hierarchyItems = await sdk.ok(sdk.search_groups_with_hierarchy({}));
+      const hierarchyItems = await sdk.ok(sdk.search_groups_with_hierarchy({ fields: 'id,parent_group_ids' }));
       const childrenByParentId = new Map<string, string[]>();
       for (const item of hierarchyItems || []) {
         const childId = String(item.id);
@@ -219,76 +237,164 @@ export async function getScopeGroupUserIds(
     }
   }
 
+  return Array.from(targetGroupIdSet);
+}
+
+async function fetchUserIdsForGroups(sdk: any, targetGroupIds: string[]): Promise<string[]> {
+  if (targetGroupIds.length === 0) {
+    return [];
+  }
+
   const scopeUserIdSet = new Set<string>();
-  for (const groupId of Array.from(targetGroupIdSet)) {
-    try {
-      const groupUsers = await sdk.ok(sdk.all_group_users({ group_id: groupId, fields: 'id' }));
-      (groupUsers || []).forEach((u: any) => {
-        if (u.id !== undefined && u.id !== null) {
-          scopeUserIdSet.add(String(u.id));
-        }
-      });
-    } catch (err: any) {
-      console.error(`Failed to fetch users for scope group ${groupId}:`, err);
-    }
+  const results = await Promise.all(
+    targetGroupIds.map(async (groupId) => {
+      try {
+        return await sdk.ok(sdk.all_group_users({ group_id: groupId, fields: 'id' }));
+      } catch (err: any) {
+        console.error(`Failed to fetch users for scope group ${groupId}:`, err);
+        return [];
+      }
+    })
+  );
+
+  for (const groupUsers of results) {
+    (groupUsers || []).forEach((u: any) => {
+      if (u.id !== undefined && u.id !== null) {
+        scopeUserIdSet.add(String(u.id));
+      }
+    });
   }
 
   return Array.from(scopeUserIdSet);
 }
 
+export async function getScopeGroupUserIds(
+  sdk: any,
+  userId: string,
+  attributeName: string = 'nano_admin_is_workflow_scope_group',
+  includeSubgroups: boolean = true
+): Promise<string[]> {
+  console.log(`Resolving scope group user IDs for user ${userId} with attribute "${attributeName}"...`);
+
+  const targetGroupIds = await getScopeGroupIds(sdk, userId, attributeName, includeSubgroups);
+  return fetchUserIdsForGroups(sdk, targetGroupIds);
+}
+
 /**
  * Resolves the set of Looker User IDs that are privileged accounts:
  * - Service Accounts (is_service_account === true)
- * - Looker Admins (holding the 'Admin' role or a role with 'administer', 'all_access', or 'unlimited' permissions)
+ * - Looker Admins (holding the 'Admin' role or a role with 'administer', 'all_access', or 'unlimited' permissions,
+ *   either directly or inherited via Looker Group memberships)
+ *
+ * Fails closed (throws) if role or user lookups are unavailable or fail.
  */
-export async function getPrivilegedUserIds(sdk: any): Promise<Set<string>> {
-  const privilegedIds = new Set<string>();
+async function resolveAdminRoleAndGroupIds(
+  sdk: any
+): Promise<{ adminRoleIds: Set<string>; adminGroupIds: Set<string> }> {
+  if (typeof sdk?.all_roles !== 'function') {
+    throw new Error('Cannot resolve privileged users: Looker SDK all_roles is unavailable.');
+  }
+
   const adminRoleIds = new Set<string>();
-
-  if (typeof sdk.all_roles === 'function') {
-    try {
-      const allRoles = await sdk.ok(sdk.all_roles({}));
-      for (const r of allRoles || []) {
-        const isAdminRole =
-          r.name === 'Admin' ||
-          r.permission_set?.all_access === true ||
-          r.permission_set?.unlimited === true ||
-          (Array.isArray(r.permission_set?.permissions) &&
-            r.permission_set.permissions.includes('administer'));
-        if (isAdminRole && r.id !== undefined && r.id !== null) {
-          adminRoleIds.add(String(r.id));
-        }
-      }
-    } catch (err) {
-      // Ignore role lookup failure
+  const allRoles = await sdk.ok(sdk.all_roles({ fields: 'id,name,permission_set' }));
+  for (const r of allRoles || []) {
+    if (isRoleAdmin(r) && r.id !== undefined && r.id !== null) {
+      adminRoleIds.add(String(r.id));
     }
   }
 
-  if (typeof sdk.all_users === 'function') {
-    try {
-      const allUsers = await sdk.ok(
-        sdk.all_users({
-          fields: 'id,is_service_account,role_ids'
-        })
-      );
-      for (const u of allUsers || []) {
-        if (u.id === undefined || u.id === null) continue;
-        const uid = String(u.id);
-        const isServiceAccount = Boolean(u.is_service_account);
-        const userRoleIds: string[] = Array.isArray(u.role_ids)
-          ? u.role_ids.map((rid: any) => String(rid))
-          : [];
-        const isAdmin =
-          Boolean(u.is_admin) || userRoleIds.some((rid) => adminRoleIds.has(rid));
-        if (isServiceAccount || isAdmin) {
-          privilegedIds.add(uid);
+  const adminGroupIds = new Set<string>();
+  if (typeof sdk.role_groups === 'function' && adminRoleIds.size > 0) {
+    const roleGroupLists = await Promise.all(
+      Array.from(adminRoleIds).map((roleId) => sdk.ok(sdk.role_groups(roleId, 'id')))
+    );
+    for (const roleGroups of roleGroupLists) {
+      for (const g of roleGroups || []) {
+        if (g?.id !== undefined && g?.id !== null) {
+          adminGroupIds.add(String(g.id));
         }
       }
-    } catch (err) {
-      // Ignore user lookup failure
     }
   }
 
+  if (typeof sdk.search_groups_with_hierarchy === 'function') {
+    const hierarchyItems = await sdk.ok(
+      sdk.search_groups_with_hierarchy({ fields: 'id,parent_group_ids,role_ids' })
+    );
+    const childrenByParentId = new Map<string, string[]>();
+    for (const item of hierarchyItems || []) {
+      const gid = String(item.id);
+      const itemRoleIds: string[] = Array.isArray(item.role_ids)
+        ? item.role_ids.map((rid: any) => String(rid))
+        : [];
+      if (itemRoleIds.some((rid) => adminRoleIds.has(rid))) {
+        adminGroupIds.add(gid);
+      }
+      const parentIds: string[] = Array.isArray(item.parent_group_ids)
+        ? item.parent_group_ids.map((pid: any) => String(pid))
+        : [];
+      for (const pid of parentIds) {
+        if (!childrenByParentId.has(pid)) childrenByParentId.set(pid, []);
+        childrenByParentId.get(pid)!.push(gid);
+      }
+    }
+
+    const queue = Array.from(adminGroupIds);
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const childId of childrenByParentId.get(current) || []) {
+        if (!adminGroupIds.has(childId)) {
+          adminGroupIds.add(childId);
+          queue.push(childId);
+        }
+      }
+    }
+  }
+
+  return { adminRoleIds, adminGroupIds };
+}
+
+async function resolvePrivilegedAndAllUserIds(
+  sdk: any
+): Promise<{ privilegedIds: Set<string>; allUserIds: string[] }> {
+  if (typeof sdk?.all_roles !== 'function' || typeof sdk?.all_users !== 'function') {
+    throw new Error('Cannot resolve privileged users: Looker SDK all_roles or all_users is unavailable.');
+  }
+
+  const { adminRoleIds, adminGroupIds } = await resolveAdminRoleAndGroupIds(sdk);
+  const privilegedIds = new Set<string>();
+
+  const allUsers = await sdk.ok(
+    sdk.all_users({
+      fields: 'id,is_service_account,role_ids,group_ids'
+    })
+  );
+  const allUserIds: string[] = [];
+  for (const u of allUsers || []) {
+    if (u.id === undefined || u.id === null) continue;
+    const uid = String(u.id);
+    allUserIds.push(uid);
+    const isServiceAccount = Boolean(u.is_service_account);
+    const userRoleIds: string[] = Array.isArray(u.role_ids)
+      ? u.role_ids.map((rid: any) => String(rid))
+      : [];
+    const userGroupIds: string[] = Array.isArray(u.group_ids)
+      ? u.group_ids.map((gid: any) => String(gid))
+      : [];
+    const isAdmin =
+      Boolean(u.is_admin) ||
+      userRoleIds.some((rid) => adminRoleIds.has(rid)) ||
+      userGroupIds.some((gid) => adminGroupIds.has(gid));
+    if (isServiceAccount || isAdmin) {
+      privilegedIds.add(uid);
+    }
+  }
+
+  return { privilegedIds, allUserIds };
+}
+
+export async function getPrivilegedUserIds(sdk: any): Promise<Set<string>> {
+  const { privilegedIds } = await resolvePrivilegedAndAllUserIds(sdk);
   return privilegedIds;
 }
 
@@ -309,6 +415,7 @@ export interface UserIdLimitationResult {
   active: boolean;
   userIds: string[];
   mode: UserIdLimitationMode;
+  scopeGroupIds?: string[];
 }
 
 export async function resolveUserIdLimitation(
@@ -328,22 +435,17 @@ export async function resolveUserIdLimitation(
   }
 
   if (mode === 'exclude_privileged') {
-    const [allUsers, privilegedIds] = await Promise.all([
-      typeof sdk.all_users === 'function'
-        ? sdk.ok(sdk.all_users({ fields: 'id,is_service_account,role_ids' }))
-        : Promise.resolve([]),
-      getPrivilegedUserIds(sdk)
-    ]);
-    const allowedIds = (allUsers || [])
-      .map((u: any) => String(u.id))
-      .filter((uid: string) => Boolean(uid) && !privilegedIds.has(uid));
+    const { privilegedIds, allUserIds } = await resolvePrivilegedAndAllUserIds(sdk);
+    const allowedIds = allUserIds.filter((uid) => Boolean(uid) && !privilegedIds.has(uid));
     return { active: true, userIds: allowedIds, mode: 'exclude_privileged' };
   }
 
   if (mode === 'scope_groups' || mode === 'scope_groups_minus_privileged') {
     const attributeName = limitation?.attribute_name || 'nano_admin_is_workflow_scope_group';
-    const includeSubgroups = Boolean(limitation?.include_subgroups);
-    const scopeUserIds = await getScopeGroupUserIds(sdk, currentUserId, attributeName, includeSubgroups);
+    const includeSubgroups =
+      limitation?.include_subgroups !== undefined ? Boolean(limitation.include_subgroups) : true;
+    const scopeGroupIds = await getScopeGroupIds(sdk, currentUserId, attributeName, includeSubgroups);
+    const scopeUserIds = await fetchUserIdsForGroups(sdk, scopeGroupIds);
 
     if (mode === 'scope_groups_minus_privileged') {
       const privilegedIds = await getPrivilegedUserIds(sdk);
@@ -351,14 +453,193 @@ export async function resolveUserIdLimitation(
       return {
         active: true,
         userIds: filteredIds,
-        mode: 'scope_groups_minus_privileged'
+        mode: 'scope_groups_minus_privileged',
+        scopeGroupIds
       };
     }
 
-    return { active: true, userIds: scopeUserIds, mode: 'scope_groups' };
+    return { active: true, userIds: scopeUserIds, mode: 'scope_groups', scopeGroupIds };
   }
 
   throw new Error(`Unsupported user_id_limitation mode: "${String(mode)}"`);
+}
+
+/**
+ * Filters an already-fetched list of candidate Looker user objects (containing
+ * `id,is_service_account,role_ids,group_ids`) against `user_id_limitation`
+ * without calling `all_users` or `all_group_users`.
+ */
+export async function filterCandidateUsersByLimitation(
+  sdk: any,
+  currentUserId: string,
+  candidates: any[],
+  limitation?: UserIdLimitation,
+  defaultMode: UserIdLimitationMode = 'self'
+): Promise<any[]> {
+  const mode: UserIdLimitationMode = limitation?.mode || defaultMode;
+
+  if (mode === 'none') {
+    return candidates || [];
+  }
+
+  if (mode === 'self') {
+    const selfId = String(currentUserId);
+    return (candidates || []).filter((u: any) => String(u?.id ?? '') === selfId);
+  }
+
+  const needsScopeGroups = mode === 'scope_groups' || mode === 'scope_groups_minus_privileged';
+  const needsPrivilegeCheck = mode === 'exclude_privileged' || mode === 'scope_groups_minus_privileged';
+
+  if (
+    mode !== 'exclude_privileged' &&
+    mode !== 'scope_groups' &&
+    mode !== 'scope_groups_minus_privileged'
+  ) {
+    throw new Error(`Unsupported user_id_limitation mode: "${String(mode)}"`);
+  }
+
+  const attributeName = limitation?.attribute_name || 'nano_admin_is_workflow_scope_group';
+  const includeSubgroups =
+    limitation?.include_subgroups !== undefined ? Boolean(limitation.include_subgroups) : true;
+
+  const [scopeGroupIds, privSets] = await Promise.all([
+    needsScopeGroups
+      ? getScopeGroupIds(sdk, currentUserId, attributeName, includeSubgroups)
+      : Promise.resolve(undefined),
+    needsPrivilegeCheck ? resolveAdminRoleAndGroupIds(sdk) : Promise.resolve(null)
+  ]);
+
+  const scopeGroupSet = scopeGroupIds ? new Set(scopeGroupIds) : null;
+
+  return (candidates || []).filter((u: any) => {
+    if (!u || u.id === undefined || u.id === null) return false;
+    const userGroupIds: string[] = Array.isArray(u.group_ids)
+      ? u.group_ids.map((gid: any) => String(gid))
+      : [];
+
+    if (scopeGroupSet && !userGroupIds.some((gid) => scopeGroupSet.has(gid))) {
+      return false;
+    }
+
+    if (privSets) {
+      const userRoleIds: string[] = Array.isArray(u.role_ids)
+        ? u.role_ids.map((rid: any) => String(rid))
+        : [];
+      const isPrivileged =
+        Boolean(u.is_service_account) ||
+        Boolean(u.is_admin) ||
+        userRoleIds.some((rid) => privSets.adminRoleIds.has(rid)) ||
+        userGroupIds.some((gid) => privSets.adminGroupIds.has(gid));
+      if (isPrivileged) return false;
+    }
+
+    return true;
+  });
+}
+
+/**
+ * Direct single-user scope check that avoids `all_users` and `all_group_users`
+ * by verifying only the specified `targetUserIds` via `sdk.user(uid, ...)`.
+ */
+export async function resolveSingleUsersLimitation(
+  sdk: any,
+  currentUserId: string,
+  targetUserIds: string[],
+  limitation?: UserIdLimitation,
+  defaultMode: UserIdLimitationMode = 'self'
+): Promise<UserIdLimitationResult> {
+  const mode: UserIdLimitationMode = limitation?.mode || defaultMode;
+
+  if (mode === 'none') {
+    return { active: false, userIds: [], mode: 'none' };
+  }
+
+  if (mode === 'self') {
+    return { active: true, userIds: [String(currentUserId)], mode: 'self' };
+  }
+
+  const cleanTargets = Array.from(
+    new Set(targetUserIds.map((id) => String(id || '').trim()).filter(Boolean))
+  );
+
+  const needsScopeGroups = mode === 'scope_groups' || mode === 'scope_groups_minus_privileged';
+  const needsPrivilegeCheck = mode === 'exclude_privileged' || mode === 'scope_groups_minus_privileged';
+
+  if (
+    mode !== 'exclude_privileged' &&
+    mode !== 'scope_groups' &&
+    mode !== 'scope_groups_minus_privileged'
+  ) {
+    throw new Error(`Unsupported user_id_limitation mode: "${String(mode)}"`);
+  }
+
+  const attributeName = limitation?.attribute_name || 'nano_admin_is_workflow_scope_group';
+  const includeSubgroups =
+    limitation?.include_subgroups !== undefined ? Boolean(limitation.include_subgroups) : true;
+
+  const [scopeGroupIds, privSets] = await Promise.all([
+    needsScopeGroups
+      ? getScopeGroupIds(sdk, currentUserId, attributeName, includeSubgroups)
+      : Promise.resolve(undefined),
+    needsPrivilegeCheck ? resolveAdminRoleAndGroupIds(sdk) : Promise.resolve(null)
+  ]);
+
+  const scopeGroupSet = scopeGroupIds ? new Set(scopeGroupIds) : null;
+  const allowedIds: string[] = [];
+
+  await Promise.all(
+    cleanTargets.map(async (uid) => {
+      try {
+        const u = await sdk.ok(sdk.user(uid, 'id,is_service_account,role_ids,group_ids'));
+        if (!u) return;
+
+        const userGroupIds: string[] = Array.isArray(u.group_ids)
+          ? u.group_ids.map((gid: any) => String(gid))
+          : [];
+
+        if (scopeGroupSet && !userGroupIds.some((gid) => scopeGroupSet.has(gid))) {
+          return;
+        }
+
+        if (privSets) {
+          const userRoleIds: string[] = Array.isArray(u.role_ids)
+            ? u.role_ids.map((rid: any) => String(rid))
+            : [];
+          const isPrivileged =
+            Boolean(u.is_service_account) ||
+            Boolean(u.is_admin) ||
+            userRoleIds.some((rid) => privSets.adminRoleIds.has(rid)) ||
+            userGroupIds.some((gid) => privSets.adminGroupIds.has(gid));
+          if (isPrivileged) return;
+        }
+
+        allowedIds.push(uid);
+      } catch {
+        // User not found or inaccessible -> excluded from scope
+      }
+    })
+  );
+
+  return {
+    active: true,
+    userIds: allowedIds,
+    mode,
+    ...(scopeGroupIds ? { scopeGroupIds } : {})
+  };
+}
+
+/**
+ * Returns true if a Looker role grants administrative privileges (named "Admin",
+ * has all_access / unlimited permissions, or includes the "administer" permission).
+ */
+export function isRoleAdmin(role: any): boolean {
+  if (!role) return false;
+  if (String(role.name || '').trim().toLowerCase() === 'admin') return true;
+  if (role.permission_set?.all_access === true || role.permission_set?.unlimited === true) return true;
+  const perms: string[] = Array.isArray(role.permission_set?.permissions)
+    ? role.permission_set.permissions
+    : [];
+  return perms.includes('administer');
 }
 
 

@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { execSync, spawn } = require('child_process');
+const { execFileSync, spawn } = require('child_process');
 const crypto = require('crypto');
 const { computeBuildHash } = require('../generate-hash');
 
@@ -36,8 +36,9 @@ function resolveGcfUrl(config) {
   try {
     // For Gen 2 Cloud Functions, prefer the Cloud Run service URI (serviceConfig.uri)
     // as it is compatible with Looker Google Cloud core Controlled Native Egress.
-    const runUri = execSync(
-      `gcloud functions describe ${config.gcf_name} --region=${config.gcp_region} --project=${config.gcp_project_id} --format="value(serviceConfig.uri)"`,
+    const runUri = execFileSync(
+      'gcloud',
+      ['functions', 'describe', config.gcf_name, `--region=${config.gcp_region}`, `--project=${config.gcp_project_id}`, '--format=value(serviceConfig.uri)'],
       { encoding: 'utf8', stdio: 'pipe' }
     ).trim();
 
@@ -45,8 +46,9 @@ function resolveGcfUrl(config) {
       return runUri;
     }
 
-    const rawUrl = execSync(
-      `gcloud functions describe ${config.gcf_name} --region=${config.gcp_region} --project=${config.gcp_project_id} --format="value(url)"`,
+    const rawUrl = execFileSync(
+      'gcloud',
+      ['functions', 'describe', config.gcf_name, `--region=${config.gcp_region}`, `--project=${config.gcp_project_id}`, '--format=value(url)'],
       { encoding: 'utf8', stdio: 'pipe' }
     ).trim();
 
@@ -73,47 +75,119 @@ function checkSecretsExistInGCP(projectId, instances = []) {
     if (targetHosts.length > 0) {
       for (const host of targetHosts) {
         const sanitizedHost = sanitizeHostForSecret(host);
-        execSync(`gcloud secrets describe NANO_ADMIN_LOOKERSDK_CLIENT_ID_${sanitizedHost} --project=${projectId}`, { stdio: 'ignore' });
-        execSync(`gcloud secrets describe NANO_ADMIN_LOOKERSDK_CLIENT_SECRET_${sanitizedHost} --project=${projectId}`, { stdio: 'ignore' });
+        execFileSync('gcloud', ['secrets', 'describe', `NANO_ADMIN_LOOKERSDK_CLIENT_ID_${sanitizedHost}`, `--project=${projectId}`], { stdio: 'ignore' });
+        execFileSync('gcloud', ['secrets', 'describe', `NANO_ADMIN_LOOKERSDK_CLIENT_SECRET_${sanitizedHost}`, `--project=${projectId}`], { stdio: 'ignore' });
       }
       return true;
     }
-    const output = execSync(`gcloud secrets list --project=${projectId} --filter="name ~ NANO_ADMIN_LOOKERSDK_CLIENT_ID_" --format="value(name)"`, { encoding: 'utf8', stdio: 'pipe' });
+    const output = execFileSync('gcloud', ['secrets', 'list', `--project=${projectId}`, '--filter=name ~ NANO_ADMIN_LOOKERSDK_CLIENT_ID_', '--format=value(name)'], { encoding: 'utf8', stdio: 'pipe' });
     return output.trim().length > 0;
   } catch (e) {
     return false;
   }
 }
 
+function buildDedicatedServiceAccountEmail(projectId) {
+  return `nano-admin-gcf@${projectId}.iam.gserviceaccount.com`;
+}
+
+function discoverGcfServiceAccounts(projectId, gcfName, gcpRegion) {
+  const defaultSaEmail = buildDedicatedServiceAccountEmail(projectId);
+  const existingAccounts = [];
+  try {
+    const raw = execFileSync(
+      'gcloud',
+      ['iam', 'service-accounts', 'list', `--project=${projectId}`, '--format=json'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    const parsed = JSON.parse(raw || '[]');
+    for (const sa of parsed) {
+      const email = String(sa?.email || '').trim();
+      if (email && !email.endsWith('-compute@developer.gserviceaccount.com')) {
+        existingAccounts.push({
+          email,
+          displayName: sa.displayName || ''
+        });
+      }
+    }
+  } catch (e) {}
+
+  let currentFunctionSa = '';
+  if (gcfName && gcpRegion) {
+    try {
+      const saEmail = execFileSync(
+        'gcloud',
+        ['functions', 'describe', gcfName, `--region=${gcpRegion}`, `--project=${projectId}`, '--format=value(serviceConfig.serviceAccountEmail)'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+      ).trim();
+      if (saEmail && !saEmail.endsWith('-compute@developer.gserviceaccount.com')) {
+        currentFunctionSa = saEmail;
+      }
+    } catch (e) {}
+  }
+
+  return {
+    defaultSaEmail,
+    existingAccounts,
+    currentFunctionSa
+  };
+}
+
 async function scanExistingResources(config, getLookerSaFn) {
   let gcpAccount = 'Unknown Account';
   try {
-    gcpAccount = execSync('gcloud config get-value account', { encoding: 'utf8' }).trim();
+    gcpAccount = execFileSync('gcloud', ['config', 'get-value', 'account'], { encoding: 'utf8' }).trim();
   } catch (e) {}
 
   console.log('\n🔎 Scanning GCP environment for existing resources...');
   let secretHmacExists = false;
   try {
-    execSync(`gcloud secrets describe GCF_HMAC_SECRET --project=${config.gcp_project_id}`, { stdio: 'ignore' });
+    execFileSync('gcloud', ['secrets', 'describe', 'GCF_HMAC_SECRET', `--project=${config.gcp_project_id}`], { stdio: 'ignore' });
     secretHmacExists = true;
   } catch (e) {}
 
   let functionExists = false;
   try {
-    execSync(`gcloud functions describe ${config.gcf_name} --region=${config.gcp_region} --project=${config.gcp_project_id}`, { stdio: 'ignore' });
+    execFileSync('gcloud', ['functions', 'describe', config.gcf_name, `--region=${config.gcp_region}`, `--project=${config.gcp_project_id}`], { stdio: 'ignore' });
     functionExists = true;
   } catch (e) {}
+
+  const gcfServiceAccountEmail = config.gcf_service_account || buildDedicatedServiceAccountEmail(config.gcp_project_id);
+  let gcfServiceAccountExists = false;
+  try {
+    execFileSync(
+      'gcloud',
+      ['iam', 'service-accounts', 'describe', gcfServiceAccountEmail, `--project=${config.gcp_project_id}`],
+      { stdio: 'ignore' }
+    );
+    gcfServiceAccountExists = true;
+  } catch (e) {}
+
+  const instances = Array.isArray(config.instances) && config.instances.length > 0
+    ? config.instances
+    : (config.looker_host ? [{ looker_host: config.looker_host }] : []);
+  const plannedSecretNames = ['GCF_HMAC_SECRET'];
+  for (const inst of instances) {
+    if (inst?.looker_host) {
+      const sanitizedHost = sanitizeHostForSecret(inst.looker_host);
+      plannedSecretNames.push(`NANO_ADMIN_LOOKERSDK_CLIENT_ID_${sanitizedHost}`);
+      plannedSecretNames.push(`NANO_ADMIN_LOOKERSDK_CLIENT_SECRET_${sanitizedHost}`);
+    }
+  }
 
   return {
     gcpAccount,
     secretHmacExists,
-    functionExists
+    functionExists,
+    gcfServiceAccountEmail,
+    gcfServiceAccountExists,
+    plannedSecretNames
   };
 }
 
-function executeDeployCommand(cmdStr) {
+function executeDeployCommand(command, args) {
   return new Promise((resolve, reject) => {
-    const child = spawn('bash', ['-c', cmdStr], { stdio: ['inherit', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { stdio: ['inherit', 'pipe', 'pipe'] });
     let stdoutBuffer = '';
     let stderrBuffer = '';
 
@@ -167,36 +241,114 @@ function printDrsTroubleshootingGuide(projectId) {
   console.log('======================================================\n');
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableIamError(err) {
+  const text = `${err?.message || ''} ${err?.stderr || ''}`.toLowerCase();
+  return (
+    text.includes('does not exist') ||
+    text.includes('not found') ||
+    text.includes('invalid_argument') ||
+    text.includes('aborted') ||
+    text.includes('concurrent')
+  );
+}
+
+async function waitForServiceAccountPropagation(saEmail, projectId, maxAttempts = 6) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      execFileSync(
+        'gcloud',
+        ['iam', 'service-accounts', 'describe', saEmail, `--project=${projectId}`],
+        { stdio: 'ignore' }
+      );
+      return;
+    } catch (err) {
+      if (attempt === maxAttempts) {
+        throw new Error(`Timed out waiting for service account ${saEmail} to propagate in IAM.`);
+      }
+      await sleep(2000 * attempt);
+    }
+  }
+}
+
+async function bindSecretAccessorWithRetry(secretName, saEmail, projectId, maxAttempts = 6) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      execFileSync(
+        'gcloud',
+        [
+          'secrets',
+          'add-iam-policy-binding',
+          secretName,
+          `--member=serviceAccount:${saEmail}`,
+          '--role=roles/secretmanager.secretAccessor',
+          `--project=${projectId}`
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      return;
+    } catch (err) {
+      const stderr = err?.stderr ? String(err.stderr).trim() : err?.message || String(err);
+      if (attempt < maxAttempts && isRetryableIamError(err)) {
+        const delayMs = 2000 * attempt;
+        console.log(`⏳ Waiting ${delayMs / 1000}s for IAM propagation before retrying secret binding on ${secretName} (attempt ${attempt}/${maxAttempts})...`);
+        await sleep(delayMs);
+        continue;
+      }
+      throw new Error(`Failed to grant roles/secretmanager.secretAccessor on secret "${secretName}" to ${saEmail}: ${stderr}`);
+    }
+  }
+}
+
 async function deployGCF(config, lookerCreds) {
   console.log('\n☁️ Setting up Google Cloud deployment...');
 
   console.log('\n📦 Compiling backend TypeScript code and generating build hash...');
-  execSync('npm run backend:build', { stdio: 'inherit' });
+  execFileSync('npm', ['run', 'backend:build'], { stdio: 'inherit' });
   syncBackendLockfile();
 
   const localBuildHash = loadLocalBuildHash();
   console.log(`Local Build Hash is: ${localBuildHash}`);
 
   console.log(`Setting active GCP project to ${config.gcp_project_id}...`);
-  execSync(`gcloud config set project ${config.gcp_project_id}`, { stdio: 'inherit' });
+  execFileSync('gcloud', ['config', 'set', 'project', config.gcp_project_id], { stdio: 'inherit' });
 
   console.log('Enabling required Google Cloud APIs (Function, Secret Manager, Cloud Build)...');
   try {
-    execSync('gcloud services enable cloudfunctions.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com', { stdio: 'inherit' });
+    execFileSync('gcloud', ['services', 'enable', 'cloudfunctions.googleapis.com', 'cloudbuild.googleapis.com', 'artifactregistry.googleapis.com', 'secretmanager.googleapis.com'], { stdio: 'inherit' });
   } catch (e) {
     console.warn('⚠️ Warning: Failed to enable services automatically. Make sure they are enabled in your GCP project.');
   }
 
-  const projectNumber = execSync(`gcloud projects describe ${config.gcp_project_id} --format="value(projectNumber)"`, { encoding: 'utf8' }).trim();
-  const defaultSa = `${projectNumber}-compute@developer.gserviceaccount.com`;
-  console.log(`Default Compute Engine service account: ${defaultSa}`);
-
-  console.log(`Ensuring Secret Accessor permission for default Compute Service Account: ${defaultSa}...`);
+  const gcfServiceAccount = config.gcf_service_account || buildDedicatedServiceAccountEmail(config.gcp_project_id);
+  console.log(`Ensuring dedicated least-privilege Cloud Function service account: ${gcfServiceAccount}...`);
   try {
-    execSync(`gcloud projects add-iam-policy-binding ${config.gcp_project_id} --member="serviceAccount:${defaultSa}" --role="roles/secretmanager.secretAccessor"`, { stdio: 'ignore' });
-    console.log('✅ Granted roles/secretmanager.secretAccessor permission.');
+    execFileSync(
+      'gcloud',
+      ['iam', 'service-accounts', 'describe', gcfServiceAccount, `--project=${config.gcp_project_id}`],
+      { stdio: 'ignore' }
+    );
+    console.log(`✅ Reusing existing dedicated service account: ${gcfServiceAccount}`);
   } catch (e) {
-    console.warn('⚠️ Warning: Failed to grant project-level Secret Accessor permission automatically.');
+    const saAccountId = gcfServiceAccount.split('@')[0];
+    execFileSync(
+      'gcloud',
+      [
+        'iam',
+        'service-accounts',
+        'create',
+        saAccountId,
+        `--project=${config.gcp_project_id}`,
+        '--display-name=Nano Admin Backend Cloud Function SA'
+      ],
+      { stdio: 'inherit' }
+    );
+    console.log(`✅ Created dedicated service account: ${gcfServiceAccount}`);
+    console.log('⏳ Waiting for new service account IAM propagation...');
+    await waitForServiceAccountPropagation(gcfServiceAccount, config.gcp_project_id);
   }
 
   let secretManagerError = null;
@@ -207,21 +359,23 @@ async function deployGCF(config, lookerCreds) {
   try {
     let hasHmac = false;
     try {
-      execSync('gcloud secrets describe GCF_HMAC_SECRET', { stdio: 'ignore' });
+      execFileSync('gcloud', ['secrets', 'describe', 'GCF_HMAC_SECRET', `--project=${config.gcp_project_id}`], { stdio: 'ignore' });
       hasHmac = true;
       console.log('✅ GCF_HMAC_SECRET already exists in Secret Manager.');
     } catch (e) {
       console.log('Creating GCF_HMAC_SECRET secret in Secret Manager...');
       try {
-        execSync('gcloud secrets create GCF_HMAC_SECRET --replication-policy="automatic"', { stdio: 'inherit' });
+        execFileSync('gcloud', ['secrets', 'create', 'GCF_HMAC_SECRET', '--replication-policy=automatic', `--project=${config.gcp_project_id}`], { stdio: 'inherit' });
       } catch (err) {}
     }
 
     if (!hasHmac) {
       const hmacSecret = crypto.randomBytes(32).toString('hex');
       console.log('Adding new secret version for GCF_HMAC_SECRET...');
-      execSync(`echo -n "${hmacSecret}" | gcloud secrets versions add GCF_HMAC_SECRET --data-file=-`, { stdio: 'inherit' });
+      execFileSync('gcloud', ['secrets', 'versions', 'add', 'GCF_HMAC_SECRET', `--project=${config.gcp_project_id}`, '--data-file=-'], { input: hmacSecret, stdio: ['pipe', 'inherit', 'inherit'] });
     }
+
+    await bindSecretAccessorWithRetry('GCF_HMAC_SECRET', gcfServiceAccount, config.gcp_project_id);
 
     const instances = Array.isArray(config.instances) && config.instances.length > 0
       ? config.instances
@@ -239,14 +393,14 @@ async function deployGCF(config, lookerCreds) {
 
         if (creds && creds.client_id && creds.client_secret) {
           console.log(`Configuring Secret Manager secret ${clientIdSecret}...`);
-          try { execSync(`gcloud secrets describe ${clientIdSecret} --project=${config.gcp_project_id}`, { stdio: 'ignore' }); }
-          catch (e) { try { execSync(`gcloud secrets create ${clientIdSecret} --replication-policy="automatic" --project=${config.gcp_project_id}`, { stdio: 'inherit' }); } catch (err) {} }
-          execSync(`echo -n "${creds.client_id}" | gcloud secrets versions add ${clientIdSecret} --project=${config.gcp_project_id} --data-file=-`, { stdio: 'inherit' });
+          try { execFileSync('gcloud', ['secrets', 'describe', clientIdSecret, `--project=${config.gcp_project_id}`], { stdio: 'ignore' }); }
+          catch (e) { try { execFileSync('gcloud', ['secrets', 'create', clientIdSecret, '--replication-policy=automatic', `--project=${config.gcp_project_id}`], { stdio: 'inherit' }); } catch (err) {} }
+          execFileSync('gcloud', ['secrets', 'versions', 'add', clientIdSecret, `--project=${config.gcp_project_id}`, '--data-file=-'], { input: creds.client_id, stdio: ['pipe', 'inherit', 'inherit'] });
 
           console.log(`Configuring Secret Manager secret ${clientSecretSecret}...`);
-          try { execSync(`gcloud secrets describe ${clientSecretSecret} --project=${config.gcp_project_id}`, { stdio: 'ignore' }); }
-          catch (e) { try { execSync(`gcloud secrets create ${clientSecretSecret} --replication-policy="automatic" --project=${config.gcp_project_id}`, { stdio: 'inherit' }); } catch (err) {} }
-          execSync(`echo -n "${creds.client_secret}" | gcloud secrets versions add ${clientSecretSecret} --project=${config.gcp_project_id} --data-file=-`, { stdio: 'inherit' });
+          try { execFileSync('gcloud', ['secrets', 'describe', clientSecretSecret, `--project=${config.gcp_project_id}`], { stdio: 'ignore' }); }
+          catch (e) { try { execFileSync('gcloud', ['secrets', 'create', clientSecretSecret, '--replication-policy=automatic', `--project=${config.gcp_project_id}`], { stdio: 'inherit' }); } catch (err) {} }
+          execFileSync('gcloud', ['secrets', 'versions', 'add', clientSecretSecret, `--project=${config.gcp_project_id}`, '--data-file=-'], { input: creds.client_secret, stdio: ['pipe', 'inherit', 'inherit'] });
         } else {
           console.log(`✅ Reusing existing Secret Manager secrets for host: ${host} (${clientIdSecret}, ${clientSecretSecret})`);
         }
@@ -254,10 +408,8 @@ async function deployGCF(config, lookerCreds) {
         secretBindings.push(`${clientIdSecret}=${clientIdSecret}:latest`);
         secretBindings.push(`${clientSecretSecret}=${clientSecretSecret}:latest`);
 
-        try {
-          execSync(`gcloud secrets add-iam-policy-binding ${clientIdSecret} --member="serviceAccount:${defaultSa}" --role="roles/secretmanager.secretAccessor" --project=${config.gcp_project_id}`, { stdio: 'ignore' });
-          execSync(`gcloud secrets add-iam-policy-binding ${clientSecretSecret} --member="serviceAccount:${defaultSa}" --role="roles/secretmanager.secretAccessor" --project=${config.gcp_project_id}`, { stdio: 'ignore' });
-        } catch (e) {}
+        await bindSecretAccessorWithRetry(clientIdSecret, gcfServiceAccount, config.gcp_project_id);
+        await bindSecretAccessorWithRetry(clientSecretSecret, gcfServiceAccount, config.gcp_project_id);
       }
     }
   } catch (smErr) {
@@ -269,26 +421,54 @@ async function deployGCF(config, lookerCreds) {
   const instanceAuthModesEnv = resolveInstanceAuthModesEnv(config.instances, config.looker_host, config.looker_port, config.auth_mode);
 
   const ingressSettings = config.gcf_ingress_settings || 'all';
+  const rawTimeout = Number.parseInt(String(config.gcf_timeout ?? 60), 10);
+  const gcfTimeout = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 60;
+  const rawCacheDuration = Number.parseInt(String(config.admin_pages_cache_duration_ms ?? 60000), 10);
+  const cacheDurationMs =
+    Number.isFinite(rawCacheDuration) && rawCacheDuration >= 0 ? rawCacheDuration : 60000;
+  const cacheInvalidationSecretSha256 =
+    typeof config.cache_invalidation_secret_sha256 === 'string'
+      ? config.cache_invalidation_secret_sha256.trim().toLowerCase()
+      : '';
+
+  const envVars = [
+    `BUILD_HASH=${localBuildHash}`,
+    `LOOKER_ALLOWED_INSTANCES=${allowedInstances}`,
+    `LOOKER_INSTANCE_AUTH_MODES=${instanceAuthModesEnv}`,
+    `ADMIN_PAGES_CACHE_DURATION_MS=${cacheDurationMs}`
+  ];
+  if (cacheInvalidationSecretSha256) {
+    envVars.push(`CACHE_INVALIDATION_SECRET_SHA256=${cacheInvalidationSecretSha256}`);
+  }
 
   console.log(`\n🚀 Deploying Cloud Function: ${config.gcf_name} to region ${config.gcp_region}...`);
+  console.log(`Configuring dedicated service account: [${gcfServiceAccount}]`);
   console.log(`Configuring instance allowlist: [${allowedInstances}]`);
   console.log(`Configuring instance auth modes: [${instanceAuthModesEnv}]`);
   console.log(`Configuring ingress settings: [${ingressSettings}]`);
-  const deployCommand = `gcloud functions deploy ${config.gcf_name} \\
-    --gen2 \\
-    --runtime=nodejs24 \\
-    --region=${config.gcp_region} \\
-    --trigger-http \\
-    --allow-unauthenticated \\
-    --ingress-settings=${ingressSettings} \\
-    --entry-point=nanoAdminBackend \\
-    --source=backend \\
-    --set-env-vars="^|^BUILD_HASH=${localBuildHash}|LOOKER_ALLOWED_INSTANCES=${allowedInstances}|LOOKER_INSTANCE_AUTH_MODES=${instanceAuthModesEnv}" \\
-    --set-secrets="${secretBindings.join(',')}"`;
+  console.log(`Configuring function timeout: [${gcfTimeout}s]`);
+  console.log(`Configuring index.md cache TTL: [${cacheDurationMs}ms]`);
+  const deployArgs = [
+    'functions',
+    'deploy',
+    config.gcf_name,
+    '--gen2',
+    '--runtime=nodejs24',
+    `--region=${config.gcp_region}`,
+    '--trigger-http',
+    '--allow-unauthenticated',
+    `--ingress-settings=${ingressSettings}`,
+    `--timeout=${gcfTimeout}`,
+    `--service-account=${gcfServiceAccount}`,
+    '--entry-point=nanoAdminBackend',
+    '--source=backend',
+    `--set-env-vars=^|^${envVars.join('|')}`,
+    `--set-secrets=${secretBindings.join(',')}`
+  ];
 
-  console.log(`Running deploy command:\n${deployCommand}\n`);
+  console.log(`Running deploy command:\ngcloud ${deployArgs.join(' ')}\n`);
   try {
-    await executeDeployCommand(deployCommand);
+    await executeDeployCommand('gcloud', deployArgs);
   } catch (error) {
     const isDrs = error.stderr && (
       error.stderr.includes('do not belong to a permitted customer') ||
@@ -318,12 +498,12 @@ async function deployExtensionToGCS(config) {
   console.log(`\n🪣 Configuring Google Cloud Storage Bucket: gs://${bucketName}...`);
 
   try {
-    execSync(`gcloud storage buckets describe gs://${bucketName} --project=${config.gcp_project_id}`, { stdio: 'ignore' });
+    execFileSync('gcloud', ['storage', 'buckets', 'describe', `gs://${bucketName}`, `--project=${config.gcp_project_id}`], { stdio: 'ignore' });
     console.log(`✅ Bucket gs://${bucketName} already exists.`);
   } catch (e) {
     console.log(`Creating new storage bucket gs://${bucketName}...`);
     try {
-      execSync(`gcloud storage buckets create gs://${bucketName} --location=${config.gcp_region} --project=${config.gcp_project_id}`, { stdio: 'inherit' });
+      execFileSync('gcloud', ['storage', 'buckets', 'create', `gs://${bucketName}`, `--location=${config.gcp_region}`, `--project=${config.gcp_project_id}`], { stdio: 'inherit' });
       console.log('✅ Bucket created successfully.');
     } catch (createErr) {
       console.error(`❌ Failed to create bucket: ${createErr.message}`);
@@ -333,7 +513,7 @@ async function deployExtensionToGCS(config) {
 
   console.log(`Setting public read access on bucket gs://${bucketName}...`);
   try {
-    execSync(`gcloud storage buckets add-iam-policy-binding gs://${bucketName} --member=allUsers --role=roles/storage.objectViewer --project=${config.gcp_project_id}`, { stdio: 'ignore' });
+    execFileSync('gcloud', ['storage', 'buckets', 'add-iam-policy-binding', `gs://${bucketName}`, '--member=allUsers', '--role=roles/storage.objectViewer', `--project=${config.gcp_project_id}`], { stdio: 'ignore' });
     console.log(`✅ Granted public read access to allUsers.`);
   } catch (iamErr) {
     console.warn(`⚠️ Warning: Failed to automatically set public read access. Ensure publicAccessPrevention is not enforced or configure the bucket policy manually.`);
@@ -351,7 +531,7 @@ async function deployExtensionToGCS(config) {
   ];
   fs.writeFileSync(corsPath, JSON.stringify(corsConfig, null, 2), 'utf8');
   try {
-    execSync(`gcloud storage buckets update gs://${bucketName} --cors-file="${corsPath}" --project=${config.gcp_project_id}`, { stdio: 'ignore' });
+    execFileSync('gcloud', ['storage', 'buckets', 'update', `gs://${bucketName}`, `--cors-file=${corsPath}`, `--project=${config.gcp_project_id}`], { stdio: 'ignore' });
     console.log(`✅ CORS policy configured successfully.`);
   } catch (corsErr) {
     console.warn(`⚠️ Warning: Failed to set CORS policy automatically: ${corsErr.message}`);
@@ -373,8 +553,8 @@ async function deployExtensionToGCS(config) {
   const uploadFiles = fs.existsSync(distDir)
     ? fs.readdirSync(distDir)
         .filter(file => publishMaps || !file.endsWith('.map'))
-        .map(file => `"${path.join('extension', 'dist', file)}"`)
-    : ['"extension/dist/*"'];
+        .map(file => path.join('extension', 'dist', file))
+    : [];
 
   if (uploadFiles.length === 0) {
     console.error('❌ No extension assets found in extension/dist to upload.');
@@ -383,10 +563,10 @@ async function deployExtensionToGCS(config) {
 
   try {
     try {
-      execSync(`gcloud storage cp -r ${uploadFiles.join(' ')} gs://${bucketName}/ --project=${config.gcp_project_id}`, { stdio: 'inherit' });
+      execFileSync('gcloud', ['storage', 'cp', '-r', ...uploadFiles, `gs://${bucketName}/`, `--project=${config.gcp_project_id}`], { stdio: 'inherit' });
     } catch (gcloudErr) {
       console.log('⚠️ gcloud storage upload failed. Trying fallback to gsutil...');
-      execSync(`gsutil cp -r ${uploadFiles.join(' ')} gs://${bucketName}/`, { stdio: 'inherit' });
+      execFileSync('gsutil', ['cp', '-r', ...uploadFiles, `gs://${bucketName}/`], { stdio: 'inherit' });
     }
     console.log(`✅ Successfully uploaded extension assets to GCS.`);
   } catch (uploadErr) {
@@ -441,7 +621,7 @@ function resolveInstanceAuthModesEnv(instances, fallbackHost, fallbackPort, fall
 function syncBackendLockfile() {
   console.log('🔒 Synchronizing backend/package-lock.json for Cloud Functions deployment...');
   try {
-    execSync('npm --prefix backend install --package-lock-only --no-workspaces', { stdio: 'inherit' });
+    execFileSync('npm', ['--prefix', 'backend', 'install', '--package-lock-only', '--no-workspaces'], { stdio: 'inherit' });
   } catch (err) {
     console.warn(`⚠️ Warning: Failed to generate backend/package-lock.json: ${err.message}`);
   }
@@ -452,6 +632,8 @@ module.exports = {
   loadLocalBuildHash,
   resolveCanonicalGcfUrl,
   resolveGcfUrl,
+  buildDedicatedServiceAccountEmail,
+  discoverGcfServiceAccounts,
   checkSecretsExistInGCP,
   scanExistingResources,
   deployGCF,

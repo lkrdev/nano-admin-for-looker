@@ -2,15 +2,26 @@ process.env.GCF_HMAC_SECRET = process.env.GCF_HMAC_SECRET || 'test_secret_for_te
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveAuthorizedGroups, isUserAuthorized, clearWorkflowCache, setCachedWorkflows } from '../auth_utils';
+import { resolveAuthorizedGroups, isUserAuthorized, clearWorkflowCache, setCachedWorkflows, getPrivilegedUserIds, resolveUserIdLimitation } from '../auth_utils';
 import { isHostAllowed, authenticateRequest } from '../auth';
-import { getChallengeAttributeId, refreshChallenge, clearChallengeAttributeIdCache } from '../challenge';
+import {
+  getChallengeAttributeId,
+  refreshChallenge,
+  clearChallengeAttributeIdCache,
+  checkRateLimit,
+  checkChallengeRefreshRateLimits,
+  releaseChallengeRefreshSlot,
+  clearRateLimitsForTest,
+  getRateLimitMapSizeForTest,
+  MAX_RATE_LIMIT_ENTRIES
+} from '../challenge';
 import { validateWorkflowsSchema } from '../actions/validate_dev_index';
 import { formatHostForLog, wrapLookerSDKWithLogging } from '../looker_logging_sdk';
 import {
   inspectGroupHierarchyForScopeGroups,
   inspectPrivilegedScopeGroupMembers,
   inspectGroupOwnersScopeOverlapWarnings,
+  inspectRoleBearingSubgroups,
   inspectUnfilteredUserManagementModeWarnings
 } from '../workflow-templates/workflow-groups-manager/backend/audit_warnings';
 import { handler as wgmHandler } from '../workflow-templates/workflow-groups-manager/backend/index';
@@ -122,10 +133,11 @@ test('isUserAuthorized — enforces default-deny and multi-instance authorizatio
 });
 
 test('isHostAllowed — enforces LOOKER_ALLOWED_INSTANCES allowlist', () => {
-  // 1. Permissive when env var is not set or empty
-  assert.equal(isHostAllowed('any.host.com', undefined), true);
-  assert.equal(isHostAllowed('any.host.com', ''), true);
-  assert.equal(isHostAllowed('any.host.com', '   '), true);
+  // 1. Fail-closed (default-deny) when env var is not set, empty, or whitespace
+  assert.equal(isHostAllowed('any.host.com', undefined), false);
+  assert.equal(isHostAllowed('any.host.com', ''), false);
+  assert.equal(isHostAllowed('any.host.com', '   '), false);
+  assert.equal(isHostAllowed('', 'dev.looker.app'), false);
 
   // 2. Strict when env var is configured
   const allowlist = 'dev.looker.app, prod.looker.app, custom.looker.app:8443';
@@ -283,6 +295,37 @@ test('LookerBackendSDK wrapper — blocks update_session and /session mutations 
     () => wrappedSdk.put('/api/4.0/session', { workspace_id: 'dev' }),
     /Security Violation: Mutating the backend Looker SDK session workspace is strictly forbidden/
   );
+  // String objects and percent-encoded paths are also blocked
+  assert.throws(
+    () => wrappedSdk.patch(new String('/session'), { workspace_id: 'dev' }),
+    /Security Violation: Mutating the backend Looker SDK session workspace is strictly forbidden/
+  );
+  assert.throws(
+    () => wrappedSdk.patch('/sessi%6fn', { workspace_id: 'dev' }),
+    /Security Violation: Mutating the backend Looker SDK session workspace is strictly forbidden/
+  );
+  assert.throws(
+    () => wrappedSdk.put('/api/4.0/%73ession', { workspace_id: 'dev' }),
+    /Security Violation: Mutating the backend Looker SDK session workspace is strictly forbidden/
+  );
+  // Non-session paths remain allowed
+  const safePatch = await wrappedSdk.patch('/api/4.0/users/1', { first_name: 'Safe' });
+  assert.equal(safePatch.path, '/api/4.0/users/1');
+
+  // _rawTarget escape hatch is not exposed, and re-wrapping preserves guards and merges context
+  assert.equal(wrappedSdk._rawTarget, undefined);
+  const rewrappedSdk: any = wrapLookerSDKWithLogging(wrappedSdk, { workflowId: 'wf_1' });
+  assert.equal(rewrappedSdk._rawTarget, undefined);
+  assert.deepEqual(rewrappedSdk._loggingContext, {
+    instanceHost: 'demoemea.cloud.looker.com',
+    userId: '2016',
+    action: 'test_action',
+    workflowId: 'wf_1'
+  });
+  assert.throws(
+    () => rewrappedSdk.update_session({ workspace_id: 'dev' }),
+    /Security Violation: Calling update_session or switching the backend Looker SDK session to the "dev" workspace is strictly forbidden/
+  );
 });
 
 test('formatHostForLog — limits logged hostnames to max 16 chars (12 leading + 4 hex hash when longer)', () => {
@@ -438,7 +481,10 @@ test('workflow-groups-manager audit_warnings — detects group-owners overlap wi
       id: 'go-wf',
       label: 'Group Owners Delegation',
       template: 'group-owners',
-      parameters: { group_ownership: { attribute_name: 'nano_admin_group_owners' } }
+      parameters: {
+        invitee_approval: 'auto',
+        group_ownership: { attribute_name: 'nano_admin_group_owners' }
+      }
     },
     {
       id: 'um-safe',
@@ -565,6 +611,25 @@ test('workflow-groups-manager handler — supports dev index_content override, i
   assert.equal(auditRes.workflow_access_matrix.length, 1);
   assert.equal(auditRes.workflow_access_matrix[0].workflow_id, 'dev-only-wf');
   assert.equal(auditRes.workflow_access_matrix[0].authorized_groups[0].owner_count, 1);
+  assert.equal('value' in auditRes.scope_attributes[0].tagged_groups[0], false);
+  assert.equal(auditRes.scope_attributes[0].tagged_groups[0].value_classification, 'yes');
+
+  const blockedIndexMd = [
+    'workflows:',
+    '  - id: bad-attr-wf',
+    '    template: user-management',
+    '    parameters:',
+    '      user_id_limitation:',
+    '        mode: scope_groups',
+    '        attribute_name: nano_admin_challenge'
+  ].join('\n');
+  const blockedAuditRes = await wgmHandler(ctx, 'get_groups_audit', { index_content: blockedIndexMd });
+  const blockedAttr = blockedAuditRes.scope_attributes.find(
+    (a: any) => a.attribute_name === 'nano_admin_challenge'
+  );
+  assert.equal(blockedAttr?.blocked, true);
+  assert.match(blockedAttr?.blocked_reason || '', /system-protected/i);
+  assert.deepEqual(blockedAttr?.tagged_groups, []);
 
   const inspectRes = await wgmHandler(ctx, 'inspect_group', { group_id: '10' });
   assert.equal(inspectRes.group.id, '10');
@@ -577,5 +642,351 @@ test('workflow-groups-manager handler — supports dev index_content override, i
     operation: 'add'
   });
   assert.equal(updateOwnersRes.raw_value, 'u:100,g:20');
+});
+
+test('workflow-groups-manager handler — enforces index.md allowlist and internal blocklist on attribute mutations', async () => {
+  clearWorkflowCache();
+  setCachedWorkflows('dev.looker.app', {
+    workflows: [
+      {
+        id: 'um-custom',
+        template: 'user-management',
+        parameters: {
+          user_id_limitation: { mode: 'scope_groups', attribute_name: 'custom_scope_attr' }
+        }
+      }
+    ]
+  });
+
+  const deletedOverrides: string[] = [];
+  const toggledGroupAttrs: string[] = [];
+  const mockSdk: any = {
+    ok: async (val: any) => await val,
+    all_user_attributes: async () => [
+      { id: 'attr_scope', name: 'nano_admin_is_workflow_scope_group', is_system: false },
+      { id: 'attr_custom_scope', name: 'custom_scope_attr', is_system: false },
+      { id: 'attr_owners', name: 'nano_admin_group_owners', is_system: false },
+      { id: 'attr_rls', name: 'tenant_access_filter', is_system: false },
+      { id: 'attr_challenge', name: 'nano_admin_challenge', is_system: false },
+      { id: 'attr_system', name: 'looker_internal_sys', is_system: true }
+    ],
+    update_user_attribute_group_value: async (groupId: string, attrId: string, body: { value: string }) => {
+      toggledGroupAttrs.push(`${groupId}:${attrId}:${body.value}`);
+      return body;
+    },
+    delete_user_attribute_group_value: async (groupId: string, attrId: string) => {
+      toggledGroupAttrs.push(`${groupId}:${attrId}:deleted`);
+      return {};
+    },
+    delete_user_attribute_user_value: async (userId: string, attrId: string) => {
+      deletedOverrides.push(`${userId}:${attrId}`);
+      return {};
+    }
+  };
+
+  const ctx: any = {
+    sdk: mockSdk,
+    userId: '100',
+    workflowId: 'wgm',
+    parameters: {},
+    instanceHost: 'dev.looker.app'
+  };
+
+  // Blocked: arbitrary access_filter or challenge attribute in toggle_group_scope
+  await assert.rejects(
+    async () => await wgmHandler(ctx, 'toggle_group_scope', { group_id: '10', attribute_name: 'tenant_access_filter', enable: false }),
+    (err: any) => err?.status === 403
+  );
+  await assert.rejects(
+    async () => await wgmHandler(ctx, 'toggle_group_scope', { group_id: '10', attribute_name: 'nano_admin_challenge', enable: false }),
+    (err: any) => err?.status === 403
+  );
+
+  // Blocked: remove_user_attribute_override targeting access_filter, challenge, or system attribute
+  await assert.rejects(
+    async () => await wgmHandler(ctx, 'remove_user_attribute_override', { user_id: '5', attribute_id: 'attr_rls' }),
+    (err: any) => err?.status === 403
+  );
+  await assert.rejects(
+    async () => await wgmHandler(ctx, 'remove_user_attribute_override', { user_id: '5', attribute_id: 'attr_challenge' }),
+    (err: any) => err?.status === 403
+  );
+  await assert.rejects(
+    async () => await wgmHandler(ctx, 'remove_user_attribute_override', { user_id: '5', attribute_id: 'attr_system' }),
+    (err: any) => err?.status === 403
+  );
+
+  // Blocked: update_group_owners / create_user_attribute / create_scope_group with unconfigured attribute
+  await assert.rejects(
+    async () => await wgmHandler(ctx, 'update_group_owners', { group_id: '10', ownership_attribute_name: 'tenant_access_filter', owner_id: '20', operation: 'add' }),
+    (err: any) => err?.status === 403
+  );
+  await assert.rejects(
+    async () => await wgmHandler(ctx, 'create_user_attribute', { attribute_name: 'tenant_access_filter' }),
+    (err: any) => err?.status === 403
+  );
+  await assert.rejects(
+    async () => await wgmHandler(ctx, 'create_scope_group', { group_name: 'Test', attribute_name: 'tenant_access_filter' }),
+    (err: any) => err?.status === 403
+  );
+
+  // Allowed: default scope attribute and index.md-configured scope attribute
+  await wgmHandler(ctx, 'toggle_group_scope', { group_id: '10', attribute_name: 'custom_scope_attr', enable: true });
+  await wgmHandler(ctx, 'remove_user_attribute_override', { user_id: '5', attribute_id: 'attr_scope' });
+  assert.deepEqual(toggledGroupAttrs, ['10:attr_custom_scope:yes']);
+  assert.deepEqual(deletedOverrides, ['5:attr_scope']);
+
+  clearWorkflowCache();
+});
+
+test('workflow-groups-manager audit_warnings — detects role-bearing and Admin-role subgroups under Scope Groups', () => {
+  const activeScopeGroups = [
+    { group_id: '10', group_name: 'Marketing', attribute_name: 'nano_admin_is_workflow_scope_group' }
+  ];
+  const hierarchyByGroupId = new Map([
+    [
+      '10',
+      {
+        max_depth: 1,
+        subgroups: [
+          { group_id: '11', group_name: 'Marketing Safe', depth: 1, parent_group_ids: ['10'], role_ids: [] },
+          { group_id: '12', group_name: 'Marketing Admins', depth: 1, parent_group_ids: ['10'], role_ids: ['r_admin'] }
+        ]
+      }
+    ]
+  ]);
+  const allRoles = [
+    { id: 'r_admin', name: 'Admin', permission_set: { all_access: true, permissions: ['administer'] } }
+  ];
+  const groupRoleIdsMap = new Map<string, string[]>([
+    ['10', []],
+    ['11', []],
+    ['12', ['r_admin']]
+  ]);
+
+  const warnings = inspectRoleBearingSubgroups(
+    activeScopeGroups,
+    hierarchyByGroupId,
+    allRoles,
+    groupRoleIdsMap
+  );
+
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].subgroup_id, '12');
+  assert.equal(warnings[0].has_admin_role, true);
+  assert.deepEqual(warnings[0].roles, [{ id: 'r_admin', name: 'Admin', is_admin: true }]);
+});
+
+test('getPrivilegedUserIds — detects group-inherited Admin roles and fails closed on API errors', async () => {
+  const sdkWithGroupAdmin: any = {
+    ok: async (val: any) => await val,
+    all_roles: async () => [
+      { id: 'r_admin', name: 'Admin', permission_set: { all_access: true, permissions: ['administer'] } },
+      { id: 'r_viewer', name: 'Viewer', permission_set: { permissions: ['access_data'] } }
+    ],
+    role_groups: async (roleId: string) => {
+      if (roleId === 'r_admin') return [{ id: 'g_admins', name: 'Looker Admins' }];
+      return [];
+    },
+    search_groups_with_hierarchy: async () => [
+      { id: 'g_admins', name: 'Looker Admins', parent_group_ids: [], role_ids: ['r_admin'] },
+      { id: 'g_admins_sub', name: 'Looker Admins Sub', parent_group_ids: ['g_admins'], role_ids: [] },
+      { id: 'g_regular', name: 'Regular', parent_group_ids: [], role_ids: ['r_viewer'] }
+    ],
+    all_users: async () => [
+      { id: '1', is_service_account: false, role_ids: [], group_ids: ['g_admins'] },
+      { id: '2', is_service_account: false, role_ids: [], group_ids: ['g_admins_sub'] },
+      { id: '3', is_service_account: true, role_ids: [], group_ids: ['g_regular'] },
+      { id: '4', is_service_account: false, role_ids: ['r_viewer'], group_ids: ['g_regular'] }
+    ]
+  };
+
+  const privileged = await getPrivilegedUserIds(sdkWithGroupAdmin);
+  assert.equal(privileged.has('1'), true);
+  assert.equal(privileged.has('2'), true);
+  assert.equal(privileged.has('3'), true);
+  assert.equal(privileged.has('4'), false);
+
+  // Fail closed when all_roles or all_users throws
+  const failingRolesSdk: any = {
+    ...sdkWithGroupAdmin,
+    all_roles: async () => {
+      throw new Error('403 Forbidden: missing see_roles');
+    }
+  };
+  await assert.rejects(async () => await getPrivilegedUserIds(failingRolesSdk), /403 Forbidden/);
+
+  const failingUsersSdk: any = {
+    ...sdkWithGroupAdmin,
+    all_users: async () => {
+      throw new Error('429 Too Many Requests');
+    }
+  };
+  await assert.rejects(async () => await getPrivilegedUserIds(failingUsersSdk), /429 Too Many Requests/);
+});
+
+test('checkRateLimit & authenticateRequest — reject >10 char X-Looker-User-ID and bound refreshLimits map', () => {
+  const prevAllowed = process.env.LOOKER_ALLOWED_INSTANCES;
+  process.env.LOOKER_ALLOWED_INSTANCES = 'dev.looker.app';
+  clearRateLimitsForTest();
+
+  try {
+    // 1. Non-canonical or >10 char X-Looker-User-ID is rejected early in authenticateRequest
+    for (const badId of ['12345678901', '00042', 'abc', '0']) {
+      const badIdRes = authenticateRequest({
+        headers: {
+          'authorization': 'looker-attribute-challenge bad',
+          'x-looker-user-id': badId,
+          'x-looker-instance-host': 'dev.looker.app'
+        }
+      } as any);
+      assert.equal(badIdRes.status, 'invalid');
+      assert.equal(badIdRes.trustedUserId, '');
+    }
+
+    // 2. Per-IP limit (10 / 5min) blocks rotating X-Looker-User-ID from same IP,
+    //    and global limit (100 / 1min) blocks distributed failures across IPs
+    for (let i = 1; i <= 10; i++) {
+      assert.equal(checkChallengeRefreshRateLimits('dev.looker.app', String(i), '1.2.3.4'), true);
+    }
+    assert.equal(checkChallengeRefreshRateLimits('dev.looker.app', '11', '1.2.3.4'), false);
+
+    // Completing a valid handshake refunds a global/IP slot once per token, allowing another login
+    releaseChallengeRefreshSlot('looker-attribute-challenge valid_tok_1', '1.2.3.4');
+    // Replaying the exact same token (or with extra whitespace / uppercase hex / stripped prefix) does not refund a second slot
+    releaseChallengeRefreshSlot('looker-attribute-challenge valid_tok_1', '1.2.3.4');
+    releaseChallengeRefreshSlot('looker-attribute-challenge    VALID_TOK_1   ', '1.2.3.4');
+    releaseChallengeRefreshSlot('valid_tok_1', '1.2.3.4');
+    assert.equal(checkChallengeRefreshRateLimits('dev.looker.app', '11', '1.2.3.4'), true);
+    assert.equal(checkChallengeRefreshRateLimits('dev.looker.app', '12', '1.2.3.4'), false);
+    clearRateLimitsForTest();
+
+    // Global 100/min cap across different IPs
+    for (let i = 1; i <= 100; i++) {
+      assert.equal(checkChallengeRefreshRateLimits('dev.looker.app', String(i), `10.0.${Math.floor(i / 250)}.${i % 250}`), true);
+    }
+    assert.equal(checkChallengeRefreshRateLimits('dev.looker.app', '101', '9.9.9.9'), false);
+    clearRateLimitsForTest();
+
+    // Rejected per-IP requests do NOT consume global refresh budget
+    for (let i = 1; i <= 10; i++) {
+      assert.equal(checkChallengeRefreshRateLimits('dev.looker.app', String(i), '203.0.113.5'), true);
+    }
+    for (let i = 11; i <= 200; i++) {
+      assert.equal(checkChallengeRefreshRateLimits('dev.looker.app', String(i), '203.0.113.5'), false);
+    }
+    // Another IP/user still succeeds because global budget only used 10/100
+    assert.equal(checkChallengeRefreshRateLimits('dev.looker.app', '500', '198.51.100.2'), true);
+    clearRateLimitsForTest();
+
+    // 2. Oversized key is rejected in checkRateLimit
+    assert.equal(checkRateLimit('x'.repeat(257)), false);
+
+    // 3. Map is bounded at MAX_RATE_LIMIT_ENTRIES and fails closed when full
+    for (let i = 0; i < MAX_RATE_LIMIT_ENTRIES; i++) {
+      assert.equal(checkRateLimit(`dev.looker.app_${i}`), true);
+    }
+    assert.equal(getRateLimitMapSizeForTest(), MAX_RATE_LIMIT_ENTRIES);
+    assert.equal(checkRateLimit('dev.looker.app_overflow'), false);
+    assert.equal(getRateLimitMapSizeForTest(), MAX_RATE_LIMIT_ENTRIES);
+  } finally {
+    clearRateLimitsForTest();
+    process.env.LOOKER_ALLOWED_INSTANCES = prevAllowed;
+  }
+});
+
+test('workflow-groups-manager handler — manage_group_members blocks add and restricts remove to active Scope Groups', async () => {
+  let addedCalls = 0;
+  let removedCalls: Array<{ groupId: string; userId: string }> = [];
+
+  const mockSdk: any = {
+    ok: async (val: any) => await val,
+    all_user_attributes: async () => [
+      { id: 'attr_scope', name: 'nano_admin_is_workflow_scope_group' }
+    ],
+    all_user_attribute_group_values: async () => [
+      { group_id: '10', value: 'yes' },
+      { group_id: '2', value: '' }
+    ],
+    add_group_user: async () => {
+      addedCalls++;
+      return {};
+    },
+    delete_group_user: async (groupId: string, userId: string) => {
+      removedCalls.push({ groupId, userId });
+      return {};
+    }
+  };
+
+  const ctx: any = {
+    sdk: mockSdk,
+    userId: '100',
+    workflowId: 'groups-manager',
+    instanceHost: 'dev.looker.app',
+    parameters: {}
+  };
+
+  // 1. Adding users to any group is rejected
+  await assert.rejects(
+    async () =>
+      await wgmHandler(ctx, 'manage_group_members', {
+        group_id: '2',
+        user_id: '100',
+        operation: 'add'
+      }),
+    /403 Forbidden: Adding users to existing groups is disabled/i
+  );
+  assert.equal(addedCalls, 0);
+
+  // 2. Removing from a non-Scope Group (e.g. Looker Admin group '2') is rejected
+  await assert.rejects(
+    async () =>
+      await wgmHandler(ctx, 'manage_group_members', {
+        group_id: '2',
+        user_id: '1',
+        operation: 'remove'
+      }),
+    /403 Forbidden: Group "2" is not an active Scope Group/i
+  );
+
+  // 3. Removing a member from an active Scope Group ('10') for remediation succeeds
+  const res = await wgmHandler(ctx, 'manage_group_members', {
+    group_id: '10',
+    user_id: '1',
+    operation: 'remove'
+  });
+  assert.equal(res.success, true);
+  assert.deepEqual(removedCalls, [{ groupId: '10', userId: '1' }]);
+});
+
+test('resolveUserIdLimitation — scopeGroupIds respects limitation.include_subgroups flag', async () => {
+  const sdk: any = {
+    ok: async (val: any) => await val,
+    user: async () => ({ id: '100', group_ids: ['10'] }),
+    all_user_attributes: async () => [
+      { id: 'attr_scope', name: 'nano_admin_is_workflow_scope_group' }
+    ],
+    all_user_attribute_group_values: async () => [{ group_id: '10', value: 'yes' }],
+    search_groups_with_hierarchy: async () => [
+      { id: '10', name: 'Scope Root', parent_group_ids: [] },
+      { id: '11', name: 'Scope Child', parent_group_ids: ['10'] }
+    ],
+    all_group_users: async ({ group_id }: any) =>
+      String(group_id) === '10' ? [{ id: '100' }] : [{ id: '200' }]
+  };
+
+  const withoutSubgroups = await resolveUserIdLimitation(sdk, '100', {
+    mode: 'scope_groups',
+    include_subgroups: false
+  });
+  assert.deepEqual(withoutSubgroups.scopeGroupIds, ['10']);
+  assert.deepEqual(withoutSubgroups.userIds, ['100']);
+
+  const withSubgroups = await resolveUserIdLimitation(sdk, '100', {
+    mode: 'scope_groups',
+    include_subgroups: true
+  });
+  assert.deepEqual(withSubgroups.scopeGroupIds, ['10', '11']);
+  assert.deepEqual(withSubgroups.userIds, ['100', '200']);
 });
 

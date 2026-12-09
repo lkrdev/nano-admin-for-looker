@@ -53,6 +53,7 @@ export const UserAttributesTab: React.FC<UserAttributesTabProps> = ({
         </div>
       )}
 
+      {!attrsData ? null : (
       <div style={cardStyle}>
         <h3 style={{ margin: '0 0 6px 0', fontSize: '15px', fontWeight: 700, color: '#0f172a' }}>
           User Attribute Values & Overrides
@@ -149,7 +150,7 @@ export const UserAttributesTab: React.FC<UserAttributesTabProps> = ({
                           >
                             Save
                           </button>
-                          {attr.has_user_override && attr.rule !== 'must_match_admin' && (
+                          {attr.has_user_override && attr.deletable && (
                             <button
                               onClick={() => handleDeleteAttributeOverride(attr.id)}
                               disabled={actionLoading}
@@ -168,12 +169,14 @@ export const UserAttributesTab: React.FC<UserAttributesTabProps> = ({
           </table>
         )}
       </div>
+      )}
     </div>
   );
 
   // 3. Hoisted Function Implementations
   function handleFetchAttributes() {
     setLoading(true);
+    setStatusMsg(null);
     callBackend('get_user_attributes', { user_id: userId })
       .then((res) => {
         setAttrsData(res);

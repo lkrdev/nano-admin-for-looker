@@ -1,8 +1,9 @@
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const { askQuestion } = require('./ui');
-const { getLookerCliProfiles, resolveLookerProfileName, buildLookerCliFlags } = require('./prereqs');
+const { discoverGcfServiceAccounts, buildDedicatedServiceAccountEmail } = require('./gcp');
+const { getLookerCliProfiles, resolveLookerProfileName, runLookerCli } = require('./prereqs');
 
 function loadEnvFile() {
   const rootDir = path.join(__dirname, '..', '..');
@@ -37,11 +38,11 @@ function getLocalGCPDefaults() {
   let defaultProject = '';
   let defaultAccount = '';
   try {
-    defaultProject = execSync('gcloud config get-value project', { encoding: 'utf8', stdio: 'pipe' }).trim();
+    defaultProject = execFileSync('gcloud', ['config', 'get-value', 'project'], { encoding: 'utf8', stdio: 'pipe' }).trim();
     if (defaultProject.includes('(unset)')) defaultProject = '';
   } catch (e) {}
   try {
-    defaultAccount = execSync('gcloud config get-value account', { encoding: 'utf8', stdio: 'pipe' }).trim();
+    defaultAccount = execFileSync('gcloud', ['config', 'get-value', 'account'], { encoding: 'utf8', stdio: 'pipe' }).trim();
     if (defaultAccount.includes('(unset)')) defaultAccount = '';
   } catch (e) {}
   return { defaultProject, defaultAccount };
@@ -92,11 +93,20 @@ function saveConfig(configPath, config) {
     };
   });
 
+  const rawTimeout = Number.parseInt(String(config.gcf_timeout ?? 60), 10);
+  const rawCacheDuration = Number.parseInt(String(config.admin_pages_cache_duration_ms ?? 60000), 10);
   const safeConfig = {
     gcp_project_id: config.gcp_project_id,
     gcp_region: config.gcp_region,
     gcf_name: config.gcf_name,
     gcf_ingress_settings: normalizeIngressSettings(config.gcf_ingress_settings),
+    gcf_timeout: Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 60,
+    admin_pages_cache_duration_ms:
+      Number.isFinite(rawCacheDuration) && rawCacheDuration >= 0 ? rawCacheDuration : 60000,
+    cache_invalidation_secret_sha256:
+      typeof config.cache_invalidation_secret_sha256 === 'string'
+        ? config.cache_invalidation_secret_sha256.trim().toLowerCase()
+        : '',
     gcs_bucket_name: config.gcs_bucket_name,
     instances: safeInstances
   };
@@ -158,12 +168,20 @@ function getSavedConnectionConfig(config) {
 }
 
 function getSavedGCPConfig(config) {
+  const rawCacheDuration = Number.parseInt(String(config.admin_pages_cache_duration_ms ?? 60000), 10);
+  const rawTimeout = Number.parseInt(String(config.gcf_timeout ?? 60), 10);
   const gcp = {
     gcp_project_id: config.gcp_project_id,
     gcp_region: config.gcp_region,
     gcf_name: config.gcf_name,
+    gcf_service_account: config.gcf_service_account || buildDedicatedServiceAccountEmail(config.gcp_project_id),
     gcf_ingress_settings: normalizeIngressSettings(config.gcf_ingress_settings),
-    gcs_bucket_name: config.gcs_bucket_name
+    gcs_bucket_name: config.gcs_bucket_name,
+    gcf_timeout: Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 60,
+    admin_pages_cache_duration_ms:
+      Number.isFinite(rawCacheDuration) && rawCacheDuration >= 0 ? rawCacheDuration : 60000,
+    cache_invalidation_secret_sha256:
+      typeof config.cache_invalidation_secret_sha256 === 'string' ? config.cache_invalidation_secret_sha256 : ''
   };
   if (config.gcf_url) {
     gcp.gcf_url = config.gcf_url;
@@ -294,6 +312,7 @@ async function promptGCPConfig(config, localDefaults = {}) {
   const gcfNameInput = await askQuestion(`Enter Cloud Function Name [${config.gcf_name || 'nano-admin-backend'}]: `);
   const functionName = gcfNameInput || config.gcf_name || 'nano-admin-backend';
 
+  const gcfServiceAccount = await promptGCFServiceAccount(finalProjectId, functionName, region, config.gcf_service_account);
   const gcfIngressSettings = await promptGCFIngressSettings(config.gcf_ingress_settings);
 
   const defaultBucket = config.gcs_bucket_name || `${finalProjectId}-nano-admin-extension`;
@@ -304,6 +323,7 @@ async function promptGCPConfig(config, localDefaults = {}) {
     gcp_project_id: finalProjectId,
     gcp_region: region,
     gcf_name: functionName,
+    gcf_service_account: gcfServiceAccount,
     gcf_ingress_settings: gcfIngressSettings,
     gcs_bucket_name: bucketName
   };
@@ -311,6 +331,24 @@ async function promptGCPConfig(config, localDefaults = {}) {
     res.gcf_url = config.gcf_url;
   }
   return res;
+}
+
+async function promptGCFServiceAccount(projectId, gcfName, region, savedSa) {
+  console.log('\n🔐 Discovering Cloud Function Service Accounts (least-privilege IAM)...');
+  const { defaultSaEmail, existingAccounts, currentFunctionSa } = discoverGcfServiceAccounts(projectId, gcfName, region);
+
+  if (existingAccounts.length > 0) {
+    console.log('  Discovered non-default Service Accounts in project:');
+    existingAccounts.forEach((sa, idx) => {
+      console.log(`    ${idx + 1}. ${sa.email}${sa.displayName ? ` (${sa.displayName})` : ''}`);
+    });
+  } else {
+    console.log(`  No custom Service Accounts found; will create dedicated SA: ${defaultSaEmail}`);
+  }
+
+  const defaultChoice = savedSa || currentFunctionSa || defaultSaEmail;
+  const saInput = await askQuestion(`Enter dedicated Service Account email for Cloud Function [${defaultChoice}]: `);
+  return (saInput || defaultChoice).trim();
 }
 
 function normalizeIngressSettings(val) {
@@ -350,7 +388,7 @@ async function promptLookerServiceAccount(connectionConfig, gcpConfig, existingC
   console.log(`\n🔎 Inspecting Looker host ${connectionConfig.looker_host} for existing service accounts...`);
   let matchedSAs = [];
   try {
-    const out = execSync(`looker-cli api user search_users --is_service_account=true ${buildLookerCliFlags(connectionConfig)}`, { encoding: 'utf8', stdio: 'pipe' });
+    const out = runLookerCli(['api', 'user', 'search_users', '--is_service_account=true'], connectionConfig);
     const users = JSON.parse(out);
     if (users && users.length > 0) {
       matchedSAs = users.filter((u) => {
