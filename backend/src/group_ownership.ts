@@ -111,7 +111,9 @@ export async function resolveAllGroupsOwnershipMap(
 }> {
   const allAttributes =
     preloadedAttributes ||
-    (typeof sdk.all_user_attributes === 'function' ? await sdk.ok(sdk.all_user_attributes({})) : []);
+    (typeof sdk.all_user_attributes === 'function'
+      ? await sdk.ok(sdk.all_user_attributes({ fields: 'id,name' }))
+      : []);
 
   const targetAttr = (allAttributes || []).find((a: any) => a.name === attributeName);
   const ownershipByGroupId = new Map<string, GroupOwnershipRecord>();
@@ -124,22 +126,31 @@ export async function resolveAllGroupsOwnershipMap(
     };
   }
 
-  const usersMap = preloadedUsersMap || (await buildUsersMap(sdk));
-  const groupsMap = preloadedGroupsMap || (await buildGroupsMap(sdk));
-
   let groupValues: any[] = [];
-  try {
-    groupValues = await sdk.ok(sdk.all_user_attribute_group_values(targetAttr.id));
-  } catch (err) {
-    groupValues = [];
-  }
+  const [fetchedGroupValues, groupsMap] = await Promise.all([
+    sdk.ok(sdk.all_user_attribute_group_values(targetAttr.id, 'group_id,value')).catch(() => []),
+    preloadedGroupsMap ? Promise.resolve(preloadedGroupsMap) : buildGroupsMap(sdk)
+  ]);
+  groupValues = fetchedGroupValues || [];
 
-  for (const gv of groupValues || []) {
+  const parsedEntries: Array<{ groupId: string; rawValue: string; specifiers: GroupOwnerSpecifier[] }> = [];
+  const ownerUserIds = new Set<string>();
+  for (const gv of groupValues) {
     const groupId = String(gv.group_id);
     const rawValue = String(gv.value || '').trim();
     const specifiers = parseGroupOwnerSpecifiers(rawValue);
     if (specifiers.length === 0) continue;
+    parsedEntries.push({ groupId, rawValue, specifiers });
+    for (const spec of specifiers) {
+      if (spec.type === 'user') {
+        ownerUserIds.add(spec.id);
+      }
+    }
+  }
 
+  const usersMap = preloadedUsersMap || (await buildUsersMapForIds(sdk, Array.from(ownerUserIds)));
+
+  for (const { groupId, rawValue, specifiers } of parsedEntries) {
     const owners: ResolvedGroupOwner[] = specifiers.map((spec) =>
       resolveOwnerMetadata(spec, usersMap, groupsMap)
     );
@@ -179,14 +190,16 @@ export async function resolveOwnedGroupHierarchy(
   rootOwnedGroups: OwnedGroupNode[];
 }> {
   const cleanUserId = String(currentUserId);
-  const userGroupIds = new Set<string>(await getUserGroups(sdk, cleanUserId));
-  const usersMap = await buildUsersMap(sdk);
-  const groupsMap = await buildGroupsMap(sdk);
+  const [userGroupIdsList, groupsMap] = await Promise.all([
+    getUserGroups(sdk, cleanUserId),
+    buildGroupsMap(sdk)
+  ]);
+  const userGroupIds = new Set<string>(userGroupIdsList);
 
   const { attributeExists, ownershipByGroupId } = await resolveAllGroupsOwnershipMap(
     sdk,
     attributeName,
-    usersMap,
+    undefined,
     groupsMap
   );
 
@@ -427,6 +440,29 @@ function createOwnedGroupNode(
     owner_count: ownRecord ? ownRecord.owner_count : 0,
     subgroups: []
   };
+}
+
+async function buildUsersMapForIds(sdk: any, userIds: string[]): Promise<Map<string, any>> {
+  const map = new Map<string, any>();
+  if (userIds.length === 0) return map;
+  if (typeof sdk.user === 'function') {
+    await Promise.all(
+      userIds.map(async (uid) => {
+        try {
+          const u = await sdk.ok(
+            sdk.user(uid, 'id,first_name,last_name,display_name,email,is_disabled,is_service_account,role_ids')
+          );
+          if (u && u.id !== undefined && u.id !== null) {
+            map.set(String(u.id), u);
+          }
+        } catch {
+          // User not found or inaccessible
+        }
+      })
+    );
+    return map;
+  }
+  return buildUsersMap(sdk);
 }
 
 async function buildUsersMap(sdk: any): Promise<Map<string, any>> {

@@ -65,6 +65,7 @@ export interface NormalizedUserManagementParameters {
   user_id_limitation: {
     mode: UserIdLimitationMode;
     attribute_name: string;
+    include_subgroups: boolean;
   };
   profile: ProfileParameters;
   credentials: CredentialsParameters;
@@ -121,6 +122,8 @@ export function normalizeParameters(rawParams: Record<string, any> = {}): Normal
       ? rawMode
       : 'scope_groups_minus_privileged';
   const attributeName = String(rawLimitation.attribute_name || 'nano_admin_is_workflow_scope_group').trim();
+  const includeSubgroups =
+    rawLimitation.include_subgroups !== undefined ? Boolean(rawLimitation.include_subgroups) : true;
 
   const rawProfile = rawParams.profile || {};
   const profile: ProfileParameters = {
@@ -221,7 +224,8 @@ export function normalizeParameters(rawParams: Record<string, any> = {}): Normal
   return {
     user_id_limitation: {
       mode: normalizedMode,
-      attribute_name: attributeName
+      attribute_name: attributeName,
+      include_subgroups: includeSubgroups
     },
     profile,
     credentials,

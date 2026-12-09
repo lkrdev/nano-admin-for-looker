@@ -81,8 +81,7 @@ async function resolveLimitation(
   singleUserTargetIds?: string[]
 ): Promise<UserIdLimitationResult> {
   const limitationConfig = {
-    ...params.user_id_limitation,
-    include_subgroups: true
+    ...params.user_id_limitation
   };
   if (Array.isArray(singleUserTargetIds)) {
     return await resolveSingleUsersLimitation(

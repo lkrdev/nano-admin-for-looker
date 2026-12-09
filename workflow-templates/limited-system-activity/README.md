@@ -12,7 +12,7 @@ This workflow template allows Nano Admin to expose a controlled slice of Looker'
 - **Enforced User ID Filtering**:
   - Automatically injects the appropriate user ID filter field into all executed queries based on:
     - `"self"` (default): Filters to the invoking user's Looker User ID.
-    - `"scope_groups"`: Filters to all user IDs belonging to scope group(s) the current user is in that have the specified user attribute (default: `nano_admin_is_workflow_scope_group`) set to `"yes"`.
+    - `"scope_groups"`: Filters to all user IDs belonging to scope group(s) the current user is in that have the specified user attribute (default: `nano_admin_is_workflow_scope_group`) set to `"yes"`. Includes descendant child subgroups by default (`include_subgroups: true`; set `include_subgroups: false` to restrict to direct Scope Group members only).
     - `"none"`: Applies no user ID filtering.
 
 ---
@@ -59,4 +59,5 @@ parameters:
   user_id_limitation:
     mode: "scope_groups" # "self" (default), "scope_groups", or "none"
     attribute_name: "nano_admin_is_workflow_scope_group"
+    include_subgroups: true # defaults to true; set false for direct Scope Group members only
 ```

@@ -177,7 +177,7 @@ export async function getScopeGroupIds(
   sdk: any,
   userId: string,
   attributeName: string = 'nano_admin_is_workflow_scope_group',
-  includeSubgroups: boolean = false
+  includeSubgroups: boolean = true
 ): Promise<string[]> {
   const userGroupIds = await getUserGroups(sdk, userId);
   if (!userGroupIds || userGroupIds.length === 0) {
@@ -272,7 +272,7 @@ export async function getScopeGroupUserIds(
   sdk: any,
   userId: string,
   attributeName: string = 'nano_admin_is_workflow_scope_group',
-  includeSubgroups: boolean = false
+  includeSubgroups: boolean = true
 ): Promise<string[]> {
   console.log(`Resolving scope group user IDs for user ${userId} with attribute "${attributeName}"...`);
 
@@ -442,7 +442,8 @@ export async function resolveUserIdLimitation(
 
   if (mode === 'scope_groups' || mode === 'scope_groups_minus_privileged') {
     const attributeName = limitation?.attribute_name || 'nano_admin_is_workflow_scope_group';
-    const includeSubgroups = Boolean(limitation?.include_subgroups);
+    const includeSubgroups =
+      limitation?.include_subgroups !== undefined ? Boolean(limitation.include_subgroups) : true;
     const scopeGroupIds = await getScopeGroupIds(sdk, currentUserId, attributeName, includeSubgroups);
     const scopeUserIds = await fetchUserIdsForGroups(sdk, scopeGroupIds);
 
@@ -461,6 +462,79 @@ export async function resolveUserIdLimitation(
   }
 
   throw new Error(`Unsupported user_id_limitation mode: "${String(mode)}"`);
+}
+
+/**
+ * Filters an already-fetched list of candidate Looker user objects (containing
+ * `id,is_service_account,role_ids,group_ids`) against `user_id_limitation`
+ * without calling `all_users` or `all_group_users`.
+ */
+export async function filterCandidateUsersByLimitation(
+  sdk: any,
+  currentUserId: string,
+  candidates: any[],
+  limitation?: UserIdLimitation,
+  defaultMode: UserIdLimitationMode = 'self'
+): Promise<any[]> {
+  const mode: UserIdLimitationMode = limitation?.mode || defaultMode;
+
+  if (mode === 'none') {
+    return candidates || [];
+  }
+
+  if (mode === 'self') {
+    const selfId = String(currentUserId);
+    return (candidates || []).filter((u: any) => String(u?.id ?? '') === selfId);
+  }
+
+  const needsScopeGroups = mode === 'scope_groups' || mode === 'scope_groups_minus_privileged';
+  const needsPrivilegeCheck = mode === 'exclude_privileged' || mode === 'scope_groups_minus_privileged';
+
+  if (
+    mode !== 'exclude_privileged' &&
+    mode !== 'scope_groups' &&
+    mode !== 'scope_groups_minus_privileged'
+  ) {
+    throw new Error(`Unsupported user_id_limitation mode: "${String(mode)}"`);
+  }
+
+  const attributeName = limitation?.attribute_name || 'nano_admin_is_workflow_scope_group';
+  const includeSubgroups =
+    limitation?.include_subgroups !== undefined ? Boolean(limitation.include_subgroups) : true;
+
+  const [scopeGroupIds, privSets] = await Promise.all([
+    needsScopeGroups
+      ? getScopeGroupIds(sdk, currentUserId, attributeName, includeSubgroups)
+      : Promise.resolve(undefined),
+    needsPrivilegeCheck ? resolveAdminRoleAndGroupIds(sdk) : Promise.resolve(null)
+  ]);
+
+  const scopeGroupSet = scopeGroupIds ? new Set(scopeGroupIds) : null;
+
+  return (candidates || []).filter((u: any) => {
+    if (!u || u.id === undefined || u.id === null) return false;
+    const userGroupIds: string[] = Array.isArray(u.group_ids)
+      ? u.group_ids.map((gid: any) => String(gid))
+      : [];
+
+    if (scopeGroupSet && !userGroupIds.some((gid) => scopeGroupSet.has(gid))) {
+      return false;
+    }
+
+    if (privSets) {
+      const userRoleIds: string[] = Array.isArray(u.role_ids)
+        ? u.role_ids.map((rid: any) => String(rid))
+        : [];
+      const isPrivileged =
+        Boolean(u.is_service_account) ||
+        Boolean(u.is_admin) ||
+        userRoleIds.some((rid) => privSets.adminRoleIds.has(rid)) ||
+        userGroupIds.some((gid) => privSets.adminGroupIds.has(gid));
+      if (isPrivileged) return false;
+    }
+
+    return true;
+  });
 }
 
 /**
@@ -500,7 +574,8 @@ export async function resolveSingleUsersLimitation(
   }
 
   const attributeName = limitation?.attribute_name || 'nano_admin_is_workflow_scope_group';
-  const includeSubgroups = Boolean(limitation?.include_subgroups);
+  const includeSubgroups =
+    limitation?.include_subgroups !== undefined ? Boolean(limitation.include_subgroups) : true;
 
   const [scopeGroupIds, privSets] = await Promise.all([
     needsScopeGroups

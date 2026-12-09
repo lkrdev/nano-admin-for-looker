@@ -126,7 +126,10 @@ export function normalizeGroupOwnersParameters(
     user_id_limitation: {
       mode: normalizedMode,
       attribute_name: attributeName,
-      include_subgroups: Boolean(rawLimitation.include_subgroups)
+      include_subgroups:
+        rawLimitation.include_subgroups !== undefined
+          ? Boolean(rawLimitation.include_subgroups)
+          : true
     },
     memberships
   };

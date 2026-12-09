@@ -11,13 +11,11 @@ import {
   removeUserFromOwnedGroupAction,
   resolveGroupOwnersContext,
   respondToInviteAction,
+  searchCandidateUsersAction,
   updateOwnedGroupOwnerAction
 } from './actions/groups';
 
 function extractSingleUserTargets(action: string, payload: any): string[] | undefined {
-  if (action === 'get_group_details') {
-    return undefined;
-  }
   if (action === 'update_group_owner') {
     if (String(payload?.owner_type || 'user').toLowerCase() === 'group') {
       return undefined;
@@ -56,6 +54,9 @@ export const handler = async (
   }
   if (action === 'get_group_details') {
     return await getOwnedGroupDetailsAction(context, params, ownedContext, payload);
+  }
+  if (action === 'search_candidate_users') {
+    return await searchCandidateUsersAction(context, params, ownedContext, payload);
   }
   if (action === 'add_user_to_group') {
     return await addUserToOwnedGroupAction(context, params, ownedContext, payload);

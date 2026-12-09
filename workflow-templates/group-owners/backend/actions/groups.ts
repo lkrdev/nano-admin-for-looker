@@ -1,4 +1,8 @@
-import { resolveSingleUsersLimitation, resolveUserIdLimitation } from '../../../../auth_utils';
+import {
+  filterCandidateUsersByLimitation,
+  resolveSingleUsersLimitation,
+  resolveUserIdLimitation
+} from '../../../../auth_utils';
 import {
   mutateGroupOwnerSpecifier,
   resolveAllGroupsOwnershipMap,
@@ -81,6 +85,56 @@ export async function listOwnedGroupsAction(
   };
 }
 
+const DEFAULT_USER_SEARCH_LIMIT = 25;
+const MAX_USER_SEARCH_LIMIT = 50;
+const CANDIDATE_USER_FIELDS =
+  'id,first_name,last_name,display_name,email,is_disabled,is_service_account,role_ids,group_ids';
+
+export async function searchCandidateUsersAction(
+  context: WorkflowContext,
+  params: NormalizedGroupOwnersParameters,
+  ownedContext: ResolvedGroupOwnersContext,
+  payload: any
+): Promise<any> {
+  const groupId = String(payload?.group_id || '').trim();
+  assertGroupIsManageable(groupId, ownedContext);
+
+  const search = String(payload?.search || '').trim();
+  const excludeMembers = payload?.exclude_members !== false;
+  const rawLimit = Number.parseInt(String(payload?.limit ?? DEFAULT_USER_SEARCH_LIMIT), 10);
+  const limit =
+    Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.min(rawLimit, MAX_USER_SEARCH_LIMIT)
+      : DEFAULT_USER_SEARCH_LIMIT;
+
+  const currentMemberIds = new Set<string>();
+  if (excludeMembers && typeof context.sdk.all_group_users === 'function') {
+    const groupUsers = await context.sdk.ok(
+      context.sdk.all_group_users({ group_id: groupId, fields: 'id' })
+    );
+    for (const m of groupUsers || []) {
+      if (m?.id !== undefined && m?.id !== null) {
+        currentMemberIds.add(String(m.id));
+      }
+    }
+  }
+
+  const { users, hasMore } = await fetchBoundedCandidateUsers(
+    context,
+    params,
+    search,
+    limit,
+    excludeMembers ? currentMemberIds : undefined
+  );
+
+  return {
+    group_id: groupId,
+    users,
+    has_more: hasMore,
+    limit
+  };
+}
+
 export async function getOwnedGroupDetailsAction(
   context: WorkflowContext,
   params: NormalizedGroupOwnersParameters,
@@ -93,12 +147,9 @@ export async function getOwnedGroupDetailsAction(
   const sdk = context.sdk;
   const node = ownedContext.ownedGroupsById.get(groupId)!;
 
-  const [groupUsers, allUsers, allGroups, ownershipData] = await Promise.all([
+  const [groupUsers, allGroups, ownershipData] = await Promise.all([
     typeof sdk.all_group_users === 'function'
       ? sdk.ok(sdk.all_group_users({ group_id: groupId, fields: 'id,first_name,last_name,display_name,email,is_disabled' }))
-      : Promise.resolve([]),
-    typeof sdk.all_users === 'function'
-      ? sdk.ok(sdk.all_users({ fields: 'id,first_name,last_name,display_name,email,is_disabled' }))
       : Promise.resolve([]),
     typeof sdk.all_groups === 'function'
       ? sdk.ok(sdk.all_groups({ fields: 'id,name,user_count' }))
@@ -109,10 +160,13 @@ export async function getOwnedGroupDetailsAction(
   const currentMembers = (groupUsers || []).map(formatBasicUser);
   const currentMemberIds = new Set<string>(currentMembers.map((m: any) => m.id));
 
-  const eligibleUsers = filterUsersByLimitation(allUsers || [], ownedContext.limitation)
-    .map(formatBasicUser);
+  const [eligibleResult, addableResult] = await Promise.all([
+    fetchBoundedCandidateUsers(context, params, '', DEFAULT_USER_SEARCH_LIMIT),
+    fetchBoundedCandidateUsers(context, params, '', DEFAULT_USER_SEARCH_LIMIT, currentMemberIds)
+  ]);
 
-  const addableUsers = eligibleUsers.filter((u: any) => !currentMemberIds.has(u.id));
+  const eligibleUsers = eligibleResult.users;
+  const addableUsers = addableResult.users;
 
   const currentSubgroups = node.subgroups || [];
   const currentSubgroupIds = new Set<string>(currentSubgroups.map((sg) => sg.id));
@@ -150,7 +204,10 @@ export async function getOwnedGroupDetailsAction(
   const latestOwnRecord = ownershipData.ownershipByGroupId.get(groupId);
   const owners = latestOwnRecord ? latestOwnRecord.owners : node.owners;
 
-  const userById = new Map<string, any>(eligibleUsers.map((u: any) => [u.id, u]));
+  const userById = new Map<string, any>([
+    ...currentMembers.map((u: any) => [u.id, u] as [string, any]),
+    ...eligibleUsers.map((u: any) => [u.id, u] as [string, any])
+  ]);
   const pendingInvites = await fetchPendingInvitesForGroup(sdk, groupId, params, userById);
 
   return {
@@ -173,7 +230,9 @@ export async function getOwnedGroupDetailsAction(
       depth: sg.depth
     })),
     eligible_users: eligibleUsers,
+    eligible_users_has_more: eligibleResult.hasMore,
     addable_users: addableUsers,
+    addable_users_has_more: addableResult.hasMore,
     candidate_groups: candidateGroups,
     addable_child_groups: addableChildGroups,
     capabilities: params
@@ -709,6 +768,88 @@ function filterUsersByLimitation(allUsers: any[], limitation: any): any[] {
   return (allUsers || []).filter((u: any) => allowedSet.has(String(u.id)));
 }
 
+async function fetchBoundedCandidateUsers(
+  context: WorkflowContext,
+  params: NormalizedGroupOwnersParameters,
+  search: string,
+  limit: number,
+  excludeUserIds?: Set<string>
+): Promise<{ users: any[]; hasMore: boolean }> {
+  const sdk = context.sdk;
+  const trimmed = search.trim();
+  const mode = params.user_id_limitation?.mode || 'scope_groups_minus_privileged';
+  const excludesPrivileged =
+    mode === 'scope_groups_minus_privileged' || mode === 'exclude_privileged';
+  // Request extra headroom when client-side scope/member filtering is active
+  const fetchLimit = Math.max(limit + 1, excludeUserIds ? limit + excludeUserIds.size + 1 : limit + 1, 50);
+
+  let rawCandidates: any[] = [];
+  const isNumericId = /^\d+$/.test(trimmed);
+
+  if (isNumericId && typeof sdk.user === 'function') {
+    try {
+      const exactUser = await sdk.ok(sdk.user(trimmed, CANDIDATE_USER_FIELDS));
+      if (exactUser && !exactUser.is_disabled) {
+        rawCandidates = [exactUser];
+      }
+    } catch {
+      rawCandidates = [];
+    }
+  } else if (trimmed && typeof sdk.search_users_names === 'function') {
+    const cleanPattern = trimmed.replace(/[%_]/g, '').trim();
+    if (cleanPattern) {
+      rawCandidates = await sdk.ok(
+        sdk.search_users_names({
+          pattern: `%${cleanPattern}%`,
+          is_disabled: false,
+          limit: fetchLimit,
+          fields: CANDIDATE_USER_FIELDS
+        })
+      );
+    }
+  } else if (!trimmed && typeof sdk.search_users === 'function') {
+    rawCandidates = await sdk.ok(
+      sdk.search_users({
+        is_disabled: false,
+        ...(excludesPrivileged ? { is_service_account: false } : {}),
+        limit: fetchLimit,
+        fields: CANDIDATE_USER_FIELDS
+      })
+    );
+  } else if (typeof sdk.all_users === 'function') {
+    const all = await sdk.ok(sdk.all_users({ fields: CANDIDATE_USER_FIELDS }));
+    const lower = trimmed.toLowerCase();
+    rawCandidates = (all || []).filter((u: any) => {
+      if (u?.is_disabled) return false;
+      if (!lower) return true;
+      const name = String(
+        u.display_name || `${u.first_name || ''} ${u.last_name || ''}`.trim() || ''
+      ).toLowerCase();
+      const email = String(u.email || '').toLowerCase();
+      const id = String(u.id || '').toLowerCase();
+      return name.includes(lower) || email.includes(lower) || id.includes(lower);
+    });
+  }
+
+  const scopedCandidates = await filterCandidateUsersByLimitation(
+    sdk,
+    context.userId,
+    rawCandidates || [],
+    params.user_id_limitation,
+    'scope_groups_minus_privileged'
+  );
+
+  const formatted = scopedCandidates
+    .map(formatBasicUser)
+    .filter((u: any) => !excludeUserIds || !excludeUserIds.has(u.id));
+
+  const hasMore = formatted.length > limit || (rawCandidates || []).length >= fetchLimit;
+  return {
+    users: formatted.slice(0, limit),
+    hasMore
+  };
+}
+
 function formatBasicUser(u: any): any {
   const uid = String(u.id);
   return {
@@ -822,6 +963,23 @@ async function fetchPendingInvitesForGroup(
     const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(inviteAttr.id, 'group_id,value'));
     const entry = (groupValues || []).find((gv: any) => String(gv?.group_id || '').trim() === groupId);
     const { active } = parseGroupInvites(entry?.value || '', nowMs, expirationMs);
+    const missingUserIds = active
+      .map((inv) => inv.userId)
+      .filter((uid) => !userById.has(uid));
+    if (missingUserIds.length > 0 && typeof sdk.user === 'function') {
+      await Promise.all(
+        missingUserIds.map(async (uid) => {
+          try {
+            const u = await sdk.ok(
+              sdk.user(uid, 'id,first_name,last_name,display_name,email,is_disabled')
+            );
+            if (u) userById.set(uid, formatBasicUser(u));
+          } catch {
+            // Ignore missing user lookup
+          }
+        })
+      );
+    }
     return active.map((inv) => {
       const user = userById.get(inv.userId);
       return {

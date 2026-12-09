@@ -10,6 +10,8 @@ const MEMOIZED_READ_ONLY_METHODS = new Set<string>([
   'all_user_attribute_group_values',
   'all_folders',
   'user_roles',
+  'search_users',
+  'search_users_names',
   'content_metadata',
   'all_content_metadatas',
   'all_content_metadata_accesses'

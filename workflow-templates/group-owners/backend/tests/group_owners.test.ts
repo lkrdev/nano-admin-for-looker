@@ -706,3 +706,64 @@ test('group-owners: invitee_approval direct flow auto-creates attribute, prunes 
   assert.equal(autoRes.pending_invite, false);
   assert.equal(addedMembers.length, 2);
 });
+
+
+test('group-owners: search_candidate_users uses search_users_names / search_users with limit 25 and avoids all_users', async () => {
+  let allUsersCalled = false;
+  let searchNamesParams: any = null;
+  let searchUsersParams: any = null;
+
+  const manyUsers = Array.from({ length: 30 }, (_, idx) => ({
+    id: String(400 + idx),
+    first_name: `Alice${idx}`,
+    last_name: 'Smith',
+    display_name: `Alice${idx} Smith`,
+    email: `alice${idx}@example.com`,
+    is_disabled: false,
+    is_service_account: false,
+    role_ids: [],
+    group_ids: ['10']
+  }));
+
+  const sdk = buildMockLookerSdk({
+    all_users: async () => {
+      allUsersCalled = true;
+      return [];
+    },
+    search_users_names: async (p: any) => {
+      searchNamesParams = p;
+      return manyUsers;
+    },
+    search_users: async (p: any) => {
+      searchUsersParams = p;
+      return manyUsers;
+    }
+  });
+
+  const ctx = makeContext(sdk, { user_id_limitation: { mode: 'none' } }, '100');
+
+  // 1. Search by name uses search_users_names, caps at 25, sets has_more=true, never calls all_users
+  const res = await handler(ctx, 'search_candidate_users', {
+    group_id: '20',
+    search: 'Alice%',
+    exclude_members: true,
+    limit: 25
+  });
+  assert.equal(allUsersCalled, false);
+  assert.equal(searchNamesParams.pattern, '%Alice%');
+  assert.equal(searchNamesParams.is_disabled, false);
+  assert.equal(res.users.length, 25);
+  assert.equal(res.has_more, true);
+
+  // 2. Empty search uses search_users without all_users
+  const emptyRes = await handler(ctx, 'search_candidate_users', {
+    group_id: '20',
+    search: '',
+    exclude_members: false,
+    limit: 25
+  });
+  assert.equal(allUsersCalled, false);
+  assert.equal(searchUsersParams.is_disabled, false);
+  assert.equal(emptyRes.users.length, 25);
+  assert.equal(emptyRes.has_more, true);
+});

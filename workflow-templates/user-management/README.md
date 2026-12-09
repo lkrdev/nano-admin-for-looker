@@ -33,6 +33,7 @@ Defines which Looker users appear in the directory and can be inspected or modif
     - `"self"`: Only the invoking user.
     - `"none"`: All users on the instance.
   - `attribute_name` *(default: `"nano_admin_is_workflow_scope_group"`)* — Looker user attribute that designates a group as a Scope Group when its group value is `"yes"` (case-insensitive).
+  - `include_subgroups` *(default: `true`)* — Whether Scope Group user resolution also includes users in descendant child subgroups (set to `false` to restrict to direct Scope Group members only).
 - **Capabilities**
   - Lists in-scope users with name, email, active/disabled status, shared Scope Groups, manageable group memberships, and direct roles.
   - Opens a per-user detail view whose tabs are shown or hidden based on the configured `allow_view` / capability flags.
@@ -240,6 +241,7 @@ workflows:
       user_id_limitation:
         mode: "scope_groups_minus_privileged"
         attribute_name: "nano_admin_is_workflow_scope_group"
+        include_subgroups: true
       profile:
         allow_create: false
         allow_update_name: true
