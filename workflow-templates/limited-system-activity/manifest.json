@@ -1,7 +1,7 @@
 {
   "name": "Limited System Activity Template",
   "description": "Exposes a restricted slice of Looker System Activity explores with enforced performance limits and user ID access constraints.",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "mount_type": "page",
   "parameters": {
     "explores": {

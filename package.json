@@ -1,6 +1,6 @@
 {
   "name": "nano-admin-for-looker",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "description": "Looker Admin Extension with Google Cloud Function backend",
   "private": true,
   "workspaces": [

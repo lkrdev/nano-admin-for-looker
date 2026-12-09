@@ -1,7 +1,7 @@
 {
   "name": "User Management Workflow Template",
   "description": "Comprehensive delegated user administration covering user profile lifecycle, group memberships, role assignments, user attributes, folder access, credentials/sessions, and user-scoped telemetry & schedules.",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "mount_type": "page",
   "parameters": {
     "user_id_limitation": {

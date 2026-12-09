@@ -9,7 +9,9 @@ export async function getWorkflowsHandler(sdk: LookerBackendSDK, userId: string,
   const configData = await getWorkflows(sdk, instanceHost);
   const userGroups = await getUserGroups(sdk, userId);
 
-  const authorizedWorkflows = (configData.workflows || []).map((wf: any) => {
+  const listUnauthorized = Boolean(configData.list_unauthorized_workflows);
+
+  const authorizedWorkflows = (configData.workflows || []).reduce((acc: any[], wf: any) => {
     const allowedGroupIds = resolveAuthorizedGroups(wf.authorized_groups, instanceHost);
     let authorized = false;
     if (allowedGroupIds.length > 0) {
@@ -19,16 +21,19 @@ export async function getWorkflowsHandler(sdk: LookerBackendSDK, userId: string,
     const mountType = manifest.mount_type || wf.mount_type || 'page';
 
     if (!authorized) {
-      return {
-        id: wf.id,
-        label: wf.label || wf.id,
-        description: wf.description || '',
-        mount_type: mountType,
-        authorized: false
-      };
+      if (listUnauthorized) {
+        acc.push({
+          id: wf.id,
+          label: wf.label || wf.id,
+          description: wf.description || '',
+          mount_type: mountType,
+          authorized: false
+        });
+      }
+      return acc;
     }
 
-    return {
+    acc.push({
       id: wf.id,
       label: wf.label || wf.id,
       description: wf.description || '',
@@ -36,8 +41,9 @@ export async function getWorkflowsHandler(sdk: LookerBackendSDK, userId: string,
       mount_type: mountType,
       parameters: wf.parameters || {},
       authorized: true
-    };
-  });
+    });
+    return acc;
+  }, []);
 
   return {
     message: 'Workflows retrieved successfully',

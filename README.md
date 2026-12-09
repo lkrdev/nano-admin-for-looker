@@ -161,6 +161,21 @@ Register the OAuth client in Looker via the API Explorer (`register_oauth_client
 
 ---
 
+## ⚙️ `index.md` Top-Level Configuration Options
+
+Your Looker project's `index.md` YAML frontmatter defines the `workflows` list along with optional top-level settings:
+
+* **`list_unauthorized_workflows`** *(optional, boolean, default: `false`)*: By default, workflows that the current user is not authorized to access are omitted from the workflow list returned to the extension. Set `list_unauthorized_workflows: true` at the top level of `index.md` to include unauthorized workflows as locked/unaccessible entries (`id`, `label`, `description`, `mount_type`, `authorized: false`) so users can see what workflows exist and request access.
+
+```yaml
+list_unauthorized_workflows: false
+workflows:
+  - id: "kill_long_queries"
+    ...
+```
+
+---
+
 ## ⚡ Production `index.md` Caching & Cache Invalidation
 
 To avoid fetching `index.md` from Looker on every request, the backend caches the parsed `index.md` configuration in memory per Looker instance host.

@@ -17,6 +17,7 @@ export interface WorkflowContext {
       name: string;
       fields?: string[];
       values?: Record<string, any>;
+      limit?: number;
     }>;
     user_id_limitation?: UserIdLimitation;
   };
@@ -29,12 +30,21 @@ export interface WorkflowContext {
   };
 }
 
+interface SearchConfig {
+  textFields: string[];
+  exactIdField?: string;
+  supportsUserIdFilter?: boolean;
+  allUsersParam?: boolean;
+}
+
 interface TargetMeta {
   singular: string;
   idParamName: string;
   userIdParamName?: string;
+  searchConfig?: SearchConfig;
   operations: {
     list?: string;
+    search?: string;
     read?: string;
     create?: string;
     update?: string;
@@ -47,8 +57,13 @@ const TARGETS: Record<string, TargetMeta> = {
     singular: 'user',
     idParamName: 'user_id',
     userIdParamName: 'id',
+    searchConfig: {
+      textFields: ['full_name', 'email'],
+      exactIdField: 'id'
+    },
     operations: {
       list: 'all_users',
+      search: 'search_users',
       read: 'user',
       create: 'create_user',
       update: 'update_user',
@@ -58,8 +73,13 @@ const TARGETS: Record<string, TargetMeta> = {
   groups: {
     singular: 'group',
     idParamName: 'group_id',
+    searchConfig: {
+      textFields: ['name'],
+      exactIdField: 'id'
+    },
     operations: {
       list: 'all_groups',
+      search: 'search_groups',
       read: 'group',
       create: 'create_group',
       update: 'update_group',
@@ -69,8 +89,13 @@ const TARGETS: Record<string, TargetMeta> = {
   roles: {
     singular: 'role',
     idParamName: 'role_id',
+    searchConfig: {
+      textFields: ['name'],
+      exactIdField: 'id'
+    },
     operations: {
       list: 'all_roles',
+      search: 'search_roles',
       read: 'role',
       create: 'create_role',
       update: 'update_role',
@@ -92,8 +117,13 @@ const TARGETS: Record<string, TargetMeta> = {
     singular: 'folder',
     idParamName: 'folder_id',
     userIdParamName: 'user_id',
+    searchConfig: {
+      textFields: ['name'],
+      exactIdField: 'id'
+    },
     operations: {
       list: 'all_folders',
+      search: 'search_folders',
       read: 'folder',
       create: 'create_folder',
       update: 'update_folder',
@@ -104,8 +134,14 @@ const TARGETS: Record<string, TargetMeta> = {
     singular: 'look',
     idParamName: 'look_id',
     userIdParamName: 'user_id',
+    searchConfig: {
+      textFields: ['title'],
+      exactIdField: 'id',
+      supportsUserIdFilter: true
+    },
     operations: {
       list: 'all_looks',
+      search: 'search_looks',
       read: 'look',
       create: 'create_look',
       update: 'update_look',
@@ -116,8 +152,14 @@ const TARGETS: Record<string, TargetMeta> = {
     singular: 'dashboard',
     idParamName: 'dashboard_id',
     userIdParamName: 'user_id',
+    searchConfig: {
+      textFields: ['title'],
+      exactIdField: 'id',
+      supportsUserIdFilter: true
+    },
     operations: {
       list: 'all_dashboards',
+      search: 'search_dashboards',
       read: 'dashboard',
       create: 'create_dashboard',
       update: 'update_dashboard',
@@ -128,8 +170,14 @@ const TARGETS: Record<string, TargetMeta> = {
     singular: 'scheduled_plan',
     idParamName: 'scheduled_plan_id',
     userIdParamName: 'user_id',
+    searchConfig: {
+      textFields: ['name'],
+      supportsUserIdFilter: true,
+      allUsersParam: true
+    },
     operations: {
       list: 'all_scheduled_plans',
+      search: 'search_scheduled_plans',
       read: 'scheduled_plan',
       create: 'create_scheduled_plan',
       update: 'update_scheduled_plan',
@@ -191,11 +239,12 @@ export const handler = async (
     throw new Error(`Target object "${target}" is a global resource and cannot be scoped by user_id_limitation`);
   }
 
-  // Only resolve full user list up-front for list/create, target === 'users' (to avoid calling
+  // Only resolve full user list up-front for list/search/create, target === 'users' (to avoid calling
   // sdk.user on out-of-scope IDs), or self/none modes; read/update/delete on non-user resources
   // verify only the specific owner ID via resolveSingleUsersLimitation.
   const needsFullLimitationUpFront =
     action === 'list' ||
+    action === 'search' ||
     action === 'create' ||
     target === 'users' ||
     effectiveLimitationMode === 'none' ||
@@ -242,6 +291,20 @@ export const handler = async (
     }
 
     return items;
+  }
+
+  // 1b. SEARCH Operation
+  if (action === 'search') {
+    return await executeSearchOperation(
+      sdk,
+      sdkMethod,
+      target,
+      meta,
+      opConfig,
+      limitation,
+      context.userId,
+      payload
+    );
   }
 
   // 2. READ Operation
@@ -376,6 +439,126 @@ export const handler = async (
 };
 
 // --- Helper Functions ---
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/[%_]/g, char => `\\${char}`);
+}
+
+function looksLikeRecordId(query: string, target: string): boolean {
+  if (/^\d+$/.test(query)) return true;
+  if (target === 'dashboards' && /^[^\s]+::[^\s]+$/.test(query)) return true;
+  return false;
+}
+
+async function executeSearchOperation(
+  sdk: any,
+  sdkMethod: Function,
+  target: string,
+  meta: TargetMeta,
+  opConfig: { fields?: string[]; limit?: number },
+  limitation: UserIdLimitationResult,
+  invokingUserId: string,
+  payload: any
+): Promise<{ items: any[]; limit: number; offset: number; has_more: boolean }> {
+  const searchConfig = meta.searchConfig;
+  if (!searchConfig) {
+    throw new Error(`Operation "search" is not supported by Looker for target type "${target}"`);
+  }
+
+  const configuredLimit = Math.min(
+    100,
+    Math.max(1, Number(opConfig.limit) > 0 ? Math.floor(Number(opConfig.limit)) : 25)
+  );
+  const requestedLimit = Number(payload?.limit);
+  const effectiveLimit =
+    Number.isFinite(requestedLimit) && requestedLimit > 0
+      ? Math.min(configuredLimit, Math.floor(requestedLimit))
+      : configuredLimit;
+  const requestedOffset = Number(payload?.offset);
+  const offset =
+    Number.isFinite(requestedOffset) && requestedOffset >= 0 ? Math.floor(requestedOffset) : 0;
+
+  const query = String(payload?.query || '').trim();
+  const allowedFields = opConfig.fields || [];
+  const hasExplicitFields = allowedFields.length > 0 && !allowedFields.includes('*');
+  const injectedOwnerField =
+    hasExplicitFields &&
+    limitation.active &&
+    Boolean(meta.userIdParamName) &&
+    !allowedFields.includes(meta.userIdParamName!);
+
+  const effectiveFieldsList = injectedOwnerField
+    ? [...allowedFields, meta.userIdParamName!]
+    : allowedFields;
+  const fields = hasExplicitFields ? effectiveFieldsList.join(',') : undefined;
+
+  const searchParams: Record<string, any> = {
+    limit: effectiveLimit + 1,
+    offset
+  };
+  if (fields) {
+    searchParams.fields = fields;
+  }
+
+  const restrictToSelfServerSide =
+    limitation.active &&
+    limitation.mode === 'self' &&
+    Boolean(searchConfig.supportsUserIdFilter);
+
+  if (searchConfig.allUsersParam && !restrictToSelfServerSide) {
+    searchParams.all_users = true;
+  }
+
+  if (restrictToSelfServerSide) {
+    // Combine user_id with a single text field via default AND (never filter_or)
+    searchParams.user_id = String(invokingUserId);
+    if (query && searchConfig.textFields.length > 0) {
+      searchParams[searchConfig.textFields[0]] = `%${escapeLikePattern(query)}%`;
+    }
+  } else if (query) {
+    const likeValue = `%${escapeLikePattern(query)}%`;
+    let filterFieldCount = 0;
+    for (const fieldName of searchConfig.textFields) {
+      searchParams[fieldName] = likeValue;
+      filterFieldCount++;
+    }
+    if (searchConfig.exactIdField && looksLikeRecordId(query, target)) {
+      searchParams[searchConfig.exactIdField] = query;
+      filterFieldCount++;
+    }
+    if (filterFieldCount > 1) {
+      searchParams.filter_or = true;
+    }
+  }
+
+  const rawResult = await sdk.ok(sdkMethod.call(sdk, searchParams));
+  const rawItems = Array.isArray(rawResult) ? rawResult : [];
+  const hasMore = rawItems.length > effectiveLimit;
+  let items = hasMore ? rawItems.slice(0, effectiveLimit) : rawItems;
+
+  if (limitation.active && meta.userIdParamName) {
+    items = items.filter(item => {
+      const ownerId = extractOwnerUserId(item, meta);
+      return ownerId !== '' && limitation.userIds.includes(ownerId);
+    });
+  }
+
+  if (injectedOwnerField && meta.userIdParamName) {
+    const ownerKey = meta.userIdParamName;
+    items = items.map(item => {
+      const clone = { ...item };
+      delete clone[ownerKey];
+      return clone;
+    });
+  }
+
+  return {
+    items,
+    limit: effectiveLimit,
+    offset,
+    has_more: hasMore
+  };
+}
 
 /**
  * Extracts the owning user ID for a Looker resource without falling back to the
