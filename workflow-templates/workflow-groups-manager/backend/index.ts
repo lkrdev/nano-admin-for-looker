@@ -242,7 +242,7 @@ async function assertAuthorizedAttribute(
     };
   }
 
-  const allAttrs = await sdk.ok(sdk.all_user_attributes({}));
+  const allAttrs = await sdk.ok(sdk.all_user_attributes({ fields: 'id,name,is_system' }));
   const existing = (allAttrs || []).find((a: any) => a.name === cleanName);
   if (existing && isInternalBlockedAttribute(cleanName, existing)) {
     throw { status: 403, message: `403 Forbidden: Attribute "${cleanName}" is system-protected.` };
@@ -259,7 +259,7 @@ async function assertAuthorizedScopeAttributeById(
     throw { status: 400, message: 'attribute_id is required.' };
   }
 
-  const allAttrs = await sdk.ok(sdk.all_user_attributes({}));
+  const allAttrs = await sdk.ok(sdk.all_user_attributes({ fields: 'id,name,is_system' }));
   const attrObj = (allAttrs || []).find((a: any) => String(a.id) === cleanId);
   if (!attrObj) {
     throw { status: 404, message: `User attribute ID "${cleanId}" not found in Looker.` };
@@ -453,13 +453,33 @@ async function executeGroupsAudit(
 
     let groupValues: any[] = [];
     try {
-      groupValues = await sdk.ok(sdk.all_user_attribute_group_values(targetAttr.id));
+      groupValues = await sdk.ok(sdk.all_user_attribute_group_values(targetAttr.id, 'group_id,value'));
     } catch (err) {
       // Ignore
     }
 
     const taggedGroups: any[] = [];
     let attrYesCount = 0;
+
+    // Fetch group members concurrently for all groups tagged "yes"
+    const yesGroupIds = (groupValues || [])
+      .filter((gv: any) => String(gv.value || '').trim().toLowerCase() === 'yes')
+      .map((gv: any) => String(gv.group_id));
+    const groupUsersByGroupId = new Map<string, any[]>();
+    await runWithConcurrency(yesGroupIds, 15, async (groupId) => {
+      try {
+        const users = await sdk.ok(
+          sdk.all_group_users({
+            group_id: groupId,
+            fields: 'id,first_name,last_name,email,display_name'
+          })
+        );
+        groupUsersByGroupId.set(groupId, users || []);
+      } catch (err: any) {
+        console.error(`Failed to fetch users for scope group ${groupId}:`, err);
+        groupUsersByGroupId.set(groupId, []);
+      }
+    });
 
     for (const gv of groupValues || []) {
       const valStr = String(gv.value || '').trim().toLowerCase();
@@ -475,17 +495,7 @@ async function executeGroupsAudit(
         attrYesCount++;
         totalYesGroups++;
 
-        let groupUsers: any[] = [];
-        try {
-          groupUsers = await sdk.ok(
-            sdk.all_group_users({
-              group_id: groupId,
-              fields: 'id,first_name,last_name,email,display_name'
-            })
-          );
-        } catch (err: any) {
-          console.error(`Failed to fetch users for scope group ${groupId}:`, err);
-        }
+        const groupUsers = groupUsersByGroupId.get(groupId) || [];
 
         groupUsers.forEach((u: any) => {
           const uid = String(u.id);
@@ -545,7 +555,7 @@ async function executeGroupsAudit(
       let userValues: any[] = [];
       if (typeof sdk.all_user_attribute_user_values === 'function') {
         userValues = await sdk.ok(
-          sdk.all_user_attribute_user_values({ user_attribute_id: targetAttr.id })
+          sdk.all_user_attribute_user_values({ user_attribute_id: targetAttr.id, fields: 'user_id,value' })
         );
       }
       (userValues || []).forEach((uv: any) => {
@@ -631,6 +641,18 @@ async function executeGroupsAudit(
     const authGroupIds: string[] = resolveAuthorizedGroups(wf.authorized_groups, instanceHost);
     const resolvedGroups: any[] = [];
 
+    const validAuthGroupIds = authGroupIds.filter((gid: string) => groupsMap.has(gid));
+    const authMemberCounts = new Map<string, number>();
+    await runWithConcurrency(validAuthGroupIds, 15, async (gid: string) => {
+      try {
+        const gUsers = await sdk.ok(sdk.all_group_users({ group_id: gid, fields: 'id' }));
+        authMemberCounts.set(gid, (gUsers || []).length);
+      } catch (err: any) {
+        console.error(`Failed to fetch members for authorization group ${gid}:`, err);
+        authMemberCounts.set(gid, 0);
+      }
+    });
+
     for (const gid of authGroupIds) {
       const gObj = groupsMap.get(gid);
       const ownRec = primaryOwnershipMap.get(gid);
@@ -649,13 +671,7 @@ async function executeGroupsAudit(
           owners: []
         });
       } else {
-        let memberCount = 0;
-        try {
-          const gUsers = await sdk.ok(sdk.all_group_users({ group_id: gid, fields: 'id' }));
-          memberCount = (gUsers || []).length;
-        } catch (err: any) {
-          console.error(`Failed to fetch members for authorization group ${gid}:`, err);
-        }
+        const memberCount = authMemberCounts.get(gid) || 0;
 
         if (memberCount === 0) {
           uniqueEmptyAuthGroupsMap.set(gid, {
@@ -975,7 +991,7 @@ async function inspectSingleGroup(
   let subgroups: Array<{ id: string; name: string; user_count: number }> = [];
   if (typeof sdk.search_groups_with_hierarchy === 'function') {
     try {
-      const hierarchy = await sdk.ok(sdk.search_groups_with_hierarchy({}));
+      const hierarchy = await sdk.ok(sdk.search_groups_with_hierarchy({ fields: 'id,name,parent_group_ids' }));
       for (const item of hierarchy || []) {
         const pids: string[] = Array.isArray(item.parent_group_ids)
           ? item.parent_group_ids.map((p: any) => String(p))
@@ -1035,7 +1051,7 @@ async function inspectSingleGroup(
 }
 
 async function createScopeUserAttribute(sdk: any, attributeName: string, label: string) {
-  const existingAttrs = await sdk.ok(sdk.all_user_attributes({}));
+  const existingAttrs = await sdk.ok(sdk.all_user_attributes({ fields: 'id,name' }));
   const found = (existingAttrs || []).find((a: any) => a.name === attributeName);
 
   if (found) {
@@ -1073,7 +1089,7 @@ async function createScopeGroup(
   const newGroup = await sdk.ok(sdk.create_group({ name: groupName }));
 
   if (attributeName) {
-    const allAttrs = await sdk.ok(sdk.all_user_attributes({}));
+    const allAttrs = await sdk.ok(sdk.all_user_attributes({ fields: 'id,name' }));
     const attrObj = (allAttrs || []).find((a: any) => a.name === attributeName);
     if (attrObj) {
       await setGroupUserAttributeValue(sdk, String(newGroup.id), String(attrObj.id), 'yes');
@@ -1081,13 +1097,13 @@ async function createScopeGroup(
   }
 
   if (Array.isArray(userIds) && userIds.length > 0) {
-    for (const uid of userIds) {
+    await runWithConcurrency(userIds, 10, async (uid) => {
       try {
         await sdk.ok(sdk.add_group_user(String(newGroup.id), { user_id: String(uid) }));
       } catch (err: any) {
         console.error(`Failed to add user ${uid} to new scope group ${newGroup.id}:`, err);
       }
-    }
+    });
   }
 
   return {
@@ -1103,7 +1119,7 @@ async function toggleGroupScopeAttribute(
   attributeName: string,
   enable: boolean
 ) {
-  const allAttrs = await sdk.ok(sdk.all_user_attributes({}));
+  const allAttrs = await sdk.ok(sdk.all_user_attributes({ fields: 'id,name' }));
   const attrObj = (allAttrs || []).find((a: any) => a.name === attributeName);
 
   if (!attrObj) {
@@ -1161,25 +1177,45 @@ async function assertGroupIsActiveScopeGroup(
   if (!groupId) {
     throw new Error('400 Bad Request: group_id is required.');
   }
-  const allAttrs = await sdk.ok(sdk.all_user_attributes({ fields: 'id,name' }));
-  for (const attr of allAttrs || []) {
+  const allAttrs = await sdk.ok(sdk.all_user_attributes({ fields: 'id,name,is_system' }));
+  const matchingAttrs = (allAttrs || []).filter((attr: any) => {
     const attrName = String(attr?.name || '').trim();
-    if (!attrName || !scopeAttributes.has(attrName) || isInternalBlockedAttribute(attrName, attr)) {
-      continue;
-    }
-    const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(attr.id));
-    const isTaggedYes = (groupValues || []).some(
+    return Boolean(attrName) && scopeAttributes.has(attrName) && !isInternalBlockedAttribute(attrName, attr);
+  });
+
+  const groupValueLists = await Promise.all(
+    matchingAttrs.map((attr: any) => sdk.ok(sdk.all_user_attribute_group_values(attr.id, 'group_id,value')))
+  );
+  const isTaggedYes = groupValueLists.some((groupValues: any) =>
+    (groupValues || []).some(
       (gv: any) =>
         String(gv?.group_id || '').trim() === groupId &&
         classifyScopeAttributeValue(gv?.value) === 'yes'
-    );
-    if (isTaggedYes) {
-      return;
-    }
+    )
+  );
+  if (isTaggedYes) {
+    return;
   }
   throw new Error(
     `403 Forbidden: Group "${groupId}" is not an active Scope Group; member removal is restricted to active Scope Groups for remediation.`
   );
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  workerFn: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let index = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (index < items.length) {
+      const current = items[index++];
+      await workerFn(current);
+    }
+  });
+  await Promise.all(workers);
 }
 
 async function removeMemberFromScopeGroup(sdk: any, groupId: string, userId: string) {

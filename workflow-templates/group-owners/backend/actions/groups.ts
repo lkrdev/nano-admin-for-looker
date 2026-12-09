@@ -1,4 +1,4 @@
-import { resolveUserIdLimitation } from '../../../../auth_utils';
+import { resolveSingleUsersLimitation, resolveUserIdLimitation } from '../../../../auth_utils';
 import {
   mutateGroupOwnerSpecifier,
   resolveAllGroupsOwnershipMap,
@@ -20,15 +20,18 @@ import {
 
 export async function resolveGroupOwnersContext(
   context: WorkflowContext,
-  params: NormalizedGroupOwnersParameters
+  params: NormalizedGroupOwnersParameters,
+  options: { singleUserTargetIds?: string[] } = {}
 ): Promise<ResolvedGroupOwnersContext> {
-  const limitation = await resolveLimitationForGroupOwners(context, params);
-  const hierarchy = await resolveOwnedGroupHierarchy(
-    context.sdk,
-    context.userId,
-    params.ownership_attribute_name,
-    params.include_subgroups
-  );
+  const [limitation, hierarchy] = await Promise.all([
+    resolveLimitationForGroupOwners(context, params, options.singleUserTargetIds),
+    resolveOwnedGroupHierarchy(
+      context.sdk,
+      context.userId,
+      params.ownership_attribute_name,
+      params.include_subgroups
+    )
+  ]);
 
   return {
     limitation,
@@ -206,7 +209,7 @@ export async function addUserToOwnedGroupAction(
   const nowMs = Date.now();
   const expirationMs = params.invite_expiration_hours * 60 * 60 * 1000;
   const inviteAttr = await ensureInviteAttribute(context.sdk, params.invite_attribute_name);
-  const groupValues = await context.sdk.ok(context.sdk.all_user_attribute_group_values(inviteAttr.id));
+  const groupValues = await context.sdk.ok(context.sdk.all_user_attribute_group_values(inviteAttr.id, 'group_id,value'));
 
   // Prune up to 10 groups with expired invites before writing a new invite
   const valueByGroupId = await pruneExpiredInvitesBounded(
@@ -262,7 +265,7 @@ export async function cancelGroupInviteAction(
 
   const nowMs = Date.now();
   const expirationMs = params.invite_expiration_hours * 60 * 60 * 1000;
-  const groupValues = await context.sdk.ok(context.sdk.all_user_attribute_group_values(inviteAttr.id));
+  const groupValues = await context.sdk.ok(context.sdk.all_user_attribute_group_values(inviteAttr.id, 'group_id,value'));
   const entry = (groupValues || []).find((gv: any) => String(gv?.group_id || '').trim() === groupId);
   const { active } = parseGroupInvites(entry?.value || '', nowMs, expirationMs);
   const nextInvites = active.filter((inv) => inv.userId !== targetUserId);
@@ -299,7 +302,7 @@ export async function listMyInvitesAction(
 
   const nowMs = Date.now();
   const expirationMs = params.invite_expiration_hours * 60 * 60 * 1000;
-  const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(inviteAttr.id));
+  const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(inviteAttr.id, 'group_id,value'));
 
   const matchingEntries: Array<{ groupId: string; invitedAtMs: number; expiresAtMs: number }> = [];
   for (const gv of groupValues || []) {
@@ -393,7 +396,7 @@ export async function respondToInviteAction(
 
   const nowMs = Date.now();
   const expirationMs = params.invite_expiration_hours * 60 * 60 * 1000;
-  const groupValues = await context.sdk.ok(context.sdk.all_user_attribute_group_values(inviteAttr.id));
+  const groupValues = await context.sdk.ok(context.sdk.all_user_attribute_group_values(inviteAttr.id, 'group_id,value'));
   const entry = (groupValues || []).find((gv: any) => String(gv?.group_id || '').trim() === groupId);
   const { active } = parseGroupInvites(entry?.value || '', nowMs, expirationMs);
   const myInvite = active.find((inv) => inv.userId === userId);
@@ -630,9 +633,19 @@ export async function createChildGroupAction(
 
 async function resolveLimitationForGroupOwners(
   context: WorkflowContext,
-  params: NormalizedGroupOwnersParameters
+  params: NormalizedGroupOwnersParameters,
+  singleUserTargetIds?: string[]
 ) {
   const limitationConfig = params.user_id_limitation;
+  if (Array.isArray(singleUserTargetIds)) {
+    return await resolveSingleUsersLimitation(
+      context.sdk,
+      context.userId,
+      singleUserTargetIds,
+      limitationConfig,
+      'scope_groups_minus_privileged'
+    );
+  }
   if (context.helpers?.resolveUserIdLimitation) {
     return await context.helpers.resolveUserIdLimitation(
       limitationConfig,
@@ -716,7 +729,7 @@ async function resolveAncestorGroupIds(sdk: any, groupId: string): Promise<Set<s
     return ancestors;
   }
   try {
-    const hierarchy = await sdk.ok(sdk.search_groups_with_hierarchy({}));
+    const hierarchy = await sdk.ok(sdk.search_groups_with_hierarchy({ fields: 'id,parent_group_ids' }));
     const parentsByChildId = new Map<string, string[]>();
     for (const item of hierarchy || []) {
       const cid = String(item.id);
@@ -776,7 +789,7 @@ async function countPendingInvitesForUser(
     }
     const nowMs = Date.now();
     const expirationMs = params.invite_expiration_hours * 60 * 60 * 1000;
-    const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(inviteAttr.id));
+    const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(inviteAttr.id, 'group_id,value'));
     let count = 0;
     for (const gv of groupValues || []) {
       const { active } = parseGroupInvites(gv?.value || '', nowMs, expirationMs);
@@ -806,7 +819,7 @@ async function fetchPendingInvitesForGroup(
     }
     const nowMs = Date.now();
     const expirationMs = params.invite_expiration_hours * 60 * 60 * 1000;
-    const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(inviteAttr.id));
+    const groupValues = await sdk.ok(sdk.all_user_attribute_group_values(inviteAttr.id, 'group_id,value'));
     const entry = (groupValues || []).find((gv: any) => String(gv?.group_id || '').trim() === groupId);
     const { active } = parseGroupInvites(entry?.value || '', nowMs, expirationMs);
     return active.map((inv) => {

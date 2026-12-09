@@ -1,4 +1,5 @@
 import {
+  resolveSingleUsersLimitation,
   resolveUserIdLimitation,
   UserIdLimitation,
   UserIdLimitationMode,
@@ -181,13 +182,27 @@ export const handler = async (
     throw new Error(`Unsupported target object: "${target}". Supported types are: ${Object.keys(TARGETS).join(', ')}`);
   }
 
-  // Resolve user_id limitation scope (default to 'self' for user-owned resources)
-  const limitation = await resolveLimitation(context, Boolean(meta.userIdParamName));
+  // Determine whether user_id_limitation is active (reject global non-user-owned objects early)
+  const effectiveLimitationMode = getEffectiveLimitationMode(context, Boolean(meta.userIdParamName));
+  const limitationActive = effectiveLimitationMode !== 'none';
 
   // Reject configuration if user_id_limitation is enabled on a global non-user-owned object
-  if (limitation.active && !meta.userIdParamName) {
+  if (limitationActive && !meta.userIdParamName) {
     throw new Error(`Target object "${target}" is a global resource and cannot be scoped by user_id_limitation`);
   }
+
+  // Only resolve full user list up-front for list/create, target === 'users' (to avoid calling
+  // sdk.user on out-of-scope IDs), or self/none modes; read/update/delete on non-user resources
+  // verify only the specific owner ID via resolveSingleUsersLimitation.
+  const needsFullLimitationUpFront =
+    action === 'list' ||
+    action === 'create' ||
+    target === 'users' ||
+    effectiveLimitationMode === 'none' ||
+    effectiveLimitationMode === 'self';
+  const limitation: UserIdLimitationResult = needsFullLimitationUpFront
+    ? await resolveLimitation(context, Boolean(meta.userIdParamName))
+    : { active: true, userIds: [], mode: effectiveLimitationMode };
 
   const methodName = meta.operations[action as keyof typeof meta.operations];
   if (!methodName) {
@@ -235,14 +250,20 @@ export const handler = async (
     if (!id) {
       throw new Error(`Object ID is required for operation "read" on target "${target}"`);
     }
-    if (limitation.active && target === 'users' && !limitation.userIds.includes(id)) {
-      throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
+    if (limitation.active && target === 'users') {
+      const allowed = await isOwnerInScope(context, limitation, needsFullLimitationUpFront, id, Boolean(meta.userIdParamName));
+      if (!allowed) {
+        throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
+      }
     }
     const item = await sdk.ok(sdkMethod.call(sdk, id, fields));
 
     if (limitation.active && meta.userIdParamName && item) {
       const ownerId = extractOwnerUserId(item, meta);
-      if (!ownerId || !limitation.userIds.includes(ownerId)) {
+      const allowed = ownerId
+        ? await isOwnerInScope(context, limitation, needsFullLimitationUpFront, ownerId, Boolean(meta.userIdParamName))
+        : false;
+      if (!allowed) {
         throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
       }
     }
@@ -284,16 +305,23 @@ export const handler = async (
     if (!id) {
       throw new Error(`Object ID is required for operation "update" on target "${target}"`);
     }
-    if (limitation.active && target === 'users' && !limitation.userIds.includes(id)) {
-      throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
+    if (limitation.active && target === 'users') {
+      const allowed = await isOwnerInScope(context, limitation, needsFullLimitationUpFront, id, Boolean(meta.userIdParamName));
+      if (!allowed) {
+        throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
+      }
     }
 
     if (limitation.active && meta.userIdParamName) {
       const readMethodName = meta.operations.read;
       if (readMethodName && typeof sdk[readMethodName] === 'function') {
-        const existing = await sdk.ok(sdk[readMethodName].call(sdk, id));
+        const ownerCheckFields = meta.userIdParamName === 'id' ? 'id' : `id,${meta.userIdParamName},user`;
+        const existing = await sdk.ok(sdk[readMethodName].call(sdk, id, ownerCheckFields));
         const ownerId = extractOwnerUserId(existing, meta);
-        if (!ownerId || !limitation.userIds.includes(ownerId)) {
+        const allowed = ownerId
+          ? await isOwnerInScope(context, limitation, needsFullLimitationUpFront, ownerId, Boolean(meta.userIdParamName))
+          : false;
+        if (!allowed) {
           throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
         }
       }
@@ -303,7 +331,8 @@ export const handler = async (
 
     if (limitation.active && meta.userIdParamName && updateBody[meta.userIdParamName] !== undefined) {
       const newOwnerId = String(updateBody[meta.userIdParamName]);
-      if (!limitation.userIds.includes(newOwnerId)) {
+      const allowed = await isOwnerInScope(context, limitation, needsFullLimitationUpFront, newOwnerId, Boolean(meta.userIdParamName));
+      if (!allowed) {
         throw new Error(`403 Forbidden: Target owner user_id "${newOwnerId}" is outside allowed user scope`);
       }
     }
@@ -317,16 +346,23 @@ export const handler = async (
     if (!id) {
       throw new Error(`Object ID is required for operation "delete" on target "${target}"`);
     }
-    if (limitation.active && target === 'users' && !limitation.userIds.includes(id)) {
-      throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
+    if (limitation.active && target === 'users') {
+      const allowed = await isOwnerInScope(context, limitation, needsFullLimitationUpFront, id, Boolean(meta.userIdParamName));
+      if (!allowed) {
+        throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
+      }
     }
 
     if (limitation.active && meta.userIdParamName) {
       const readMethodName = meta.operations.read;
       if (readMethodName && typeof sdk[readMethodName] === 'function') {
-        const existing = await sdk.ok(sdk[readMethodName].call(sdk, id));
+        const ownerCheckFields = meta.userIdParamName === 'id' ? 'id' : `id,${meta.userIdParamName},user`;
+        const existing = await sdk.ok(sdk[readMethodName].call(sdk, id, ownerCheckFields));
         const ownerId = extractOwnerUserId(existing, meta);
-        if (!ownerId || !limitation.userIds.includes(ownerId)) {
+        const allowed = ownerId
+          ? await isOwnerInScope(context, limitation, needsFullLimitationUpFront, ownerId, Boolean(meta.userIdParamName))
+          : false;
+        if (!allowed) {
           throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
         }
       }
@@ -412,6 +448,40 @@ function buildMutationBody(
   delete result.id;
   delete result[meta.idParamName];
   return result;
+}
+
+function getEffectiveLimitationMode(
+  context: WorkflowContext,
+  isUserOwnedResource: boolean
+): UserIdLimitationMode {
+  const userLimitationConfig = context.parameters?.user_id_limitation;
+  const defaultMode: UserIdLimitationMode =
+    userLimitationConfig || isUserOwnedResource ? 'self' : 'none';
+  return userLimitationConfig?.mode || defaultMode;
+}
+
+async function isOwnerInScope(
+  context: WorkflowContext,
+  limitation: UserIdLimitationResult,
+  hasFullLimitation: boolean,
+  ownerId: string,
+  isUserOwnedResource: boolean
+): Promise<boolean> {
+  if (!limitation.active) return true;
+  if (hasFullLimitation) {
+    return limitation.userIds.includes(ownerId);
+  }
+  const userLimitationConfig = context.parameters?.user_id_limitation;
+  const defaultMode: UserIdLimitationMode =
+    userLimitationConfig || isUserOwnedResource ? 'self' : 'none';
+  const singleResult = await resolveSingleUsersLimitation(
+    context.sdk,
+    context.userId,
+    [ownerId],
+    userLimitationConfig,
+    defaultMode
+  );
+  return singleResult.userIds.includes(ownerId);
 }
 
 async function resolveLimitation(

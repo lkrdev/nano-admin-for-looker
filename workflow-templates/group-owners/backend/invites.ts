@@ -181,7 +181,7 @@ export async function resolveScopeGroupUsageByGroupId(
     for (const attrName of attrNames) {
       const attrObj = (allAttrs || []).find((a: any) => String(a?.name || '').trim() === attrName);
       if (!attrObj) continue;
-      const gvs = await sdk.ok(sdk.all_user_attribute_group_values(attrObj.id));
+      const gvs = await sdk.ok(sdk.all_user_attribute_group_values(attrObj.id, 'group_id,value'));
       const taggedGroupIds = new Set<string>(
         (gvs || [])
           .filter((gv: any) => String(gv?.value || '').trim().toLowerCase() === 'yes')

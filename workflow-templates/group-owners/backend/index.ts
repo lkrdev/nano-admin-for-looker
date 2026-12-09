@@ -14,13 +14,42 @@ import {
   updateOwnedGroupOwnerAction
 } from './actions/groups';
 
+function extractSingleUserTargets(action: string, payload: any): string[] | undefined {
+  if (action === 'get_group_details') {
+    return undefined;
+  }
+  if (action === 'update_group_owner') {
+    if (String(payload?.owner_type || 'user').toLowerCase() === 'group') {
+      return undefined;
+    }
+    return payload?.owner_id ? [String(payload.owner_id)] : [];
+  }
+  if (
+    action === 'add_user_to_group' ||
+    action === 'remove_user_from_group' ||
+    action === 'cancel_group_invite'
+  ) {
+    return payload?.user_id ? [String(payload.user_id)] : [];
+  }
+  return [];
+}
+
 export const handler = async (
   context: WorkflowContext,
   action: string,
   payload: any = {}
 ): Promise<any> => {
   const params = normalizeGroupOwnersParameters(context.parameters);
-  const ownedContext = await resolveGroupOwnersContext(context, params);
+
+  if (action === 'list_my_invites') {
+    return await listMyInvitesAction(context, params);
+  }
+  if (action === 'respond_to_invite') {
+    return await respondToInviteAction(context, params, payload);
+  }
+
+  const singleUserTargetIds = extractSingleUserTargets(action, payload);
+  const ownedContext = await resolveGroupOwnersContext(context, params, { singleUserTargetIds });
 
   if (action === 'list_owned_groups') {
     return await listOwnedGroupsAction(context, params, ownedContext);

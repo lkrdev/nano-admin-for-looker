@@ -111,7 +111,9 @@ export async function inspectGroupHierarchyForScopeGroups(
   let hierarchyItems: any[] = [];
   if (typeof sdk.search_groups_with_hierarchy === 'function') {
     try {
-      hierarchyItems = await sdk.ok(sdk.search_groups_with_hierarchy({}));
+      hierarchyItems = await sdk.ok(
+        sdk.search_groups_with_hierarchy({ fields: 'id,name,parent_group_ids,role_ids' })
+      );
     } catch (err) {
       hierarchyItems = [];
     }
@@ -205,7 +207,7 @@ export async function inspectPrivilegedScopeGroupMembers(
   const adminRoleIds = new Set<string>();
   if (typeof sdk.all_roles === 'function') {
     try {
-      const allRoles = await sdk.ok(sdk.all_roles({}));
+      const allRoles = await sdk.ok(sdk.all_roles({ fields: 'id,name,permission_set' }));
       for (const r of allRoles || []) {
         if (isRoleAdmin(r) && r.id !== undefined && r.id !== null) {
           adminRoleIds.add(String(r.id));
