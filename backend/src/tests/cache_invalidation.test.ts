@@ -47,7 +47,7 @@ test('getWorkflowCacheDurationMs defaults to 60000ms and honors ADMIN_PAGES_CACH
   }
 });
 
-test('handleCacheInvalidation clears cache without secret when CACHE_INVALIDATION_SECRET_SHA256 is unset', () => {
+test('handleCacheInvalidation fails closed when CACHE_INVALIDATION_SECRET_SHA256 is unset and allows unauthenticated access only when set to OPEN', () => {
   const prevHash = process.env.CACHE_INVALIDATION_SECRET_SHA256;
   try {
     delete process.env.CACHE_INVALIDATION_SECRET_SHA256;
@@ -55,6 +55,25 @@ test('handleCacheInvalidation clears cache without secret when CACHE_INVALIDATIO
     setCachedWorkflows('host-a.looker.app', { workflows: [] }, 60_000);
     setCachedWorkflows('host-b.looker.app', { workflows: [] }, 60_000);
 
+    // Unset fails closed with 403 and preserves cached entries
+    const resUnset = makeMockRes();
+    handleCacheInvalidation(
+      { method: 'POST', headers: {}, body: { instanceHost: 'host-a.looker.app' }, query: {} } as any,
+      resUnset
+    );
+    assert.equal(resUnset.statusCode, 403);
+
+    // Lowercase "open" must NOT bypass auth (must be exact uppercase OPEN)
+    process.env.CACHE_INVALIDATION_SECRET_SHA256 = 'open';
+    const resLowerOpen = makeMockRes();
+    handleCacheInvalidation(
+      { method: 'POST', headers: {}, body: { instanceHost: 'host-a.looker.app' }, query: {} } as any,
+      resLowerOpen
+    );
+    assert.equal(resLowerOpen.statusCode, 401);
+
+    // Explicit uppercase "OPEN" opts into unauthenticated invalidation
+    process.env.CACHE_INVALIDATION_SECRET_SHA256 = 'OPEN';
     const resHostA = makeMockRes();
     handleCacheInvalidation(
       { method: 'POST', headers: {}, body: { instanceHost: 'host-a.looker.app' }, query: {} } as any,

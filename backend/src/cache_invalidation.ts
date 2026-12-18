@@ -30,9 +30,11 @@ function timingSafeHexEquals(expectedHex: string, providedHex: string): boolean 
 
 /**
  * Handles POST /cache/invalidate to clear the in-memory production `index.md` cache.
- * When `CACHE_INVALIDATION_SECRET_SHA256` is configured (64-char hex SHA-256 digest),
- * requires `X-Cache-Invalidation-Secret: <secret>` or `Authorization: Bearer <secret>`
- * whose SHA-256 digest matches the configured hash.
+ * Fails closed (403 Forbidden) when `CACHE_INVALIDATION_SECRET_SHA256` is unset or empty.
+ * - Set `CACHE_INVALIDATION_SECRET_SHA256` to a 64-char hex SHA-256 digest to require
+ *   `X-Cache-Invalidation-Secret: <secret>` or `Authorization: Bearer <secret>`.
+ * - Set `CACHE_INVALIDATION_SECRET_SHA256=OPEN` to explicitly opt into unauthenticated
+ *   cache invalidation.
  */
 export function handleCacheInvalidation(req: ff.Request, res: ff.Response): void {
   if (req.method !== 'POST') {
@@ -40,8 +42,17 @@ export function handleCacheInvalidation(req: ff.Request, res: ff.Response): void
     return;
   }
 
-  const configuredHash = (process.env.CACHE_INVALIDATION_SECRET_SHA256 || '').trim().toLowerCase();
-  if (configuredHash) {
+  const rawConfigured = (process.env.CACHE_INVALIDATION_SECRET_SHA256 || '').trim();
+  if (!rawConfigured) {
+    res.status(403).json({
+      error: 'forbidden',
+      message: 'Cache invalidation endpoint is disabled because CACHE_INVALIDATION_SECRET_SHA256 is not configured.'
+    });
+    return;
+  }
+
+  if (rawConfigured !== 'OPEN') {
+    const configuredHash = rawConfigured.toLowerCase();
     const providedSecret = extractProvidedSecret(req);
     const providedHash = providedSecret
       ? crypto.createHash('sha256').update(providedSecret, 'utf8').digest('hex')
