@@ -33,6 +33,7 @@ export interface WorkflowContext {
 interface SearchConfig {
   textFields: string[];
   exactIdField?: string;
+  exactSlugField?: string;
   supportsUserIdFilter?: boolean;
   allUsersParam?: boolean;
 }
@@ -155,6 +156,7 @@ const TARGETS: Record<string, TargetMeta> = {
     searchConfig: {
       textFields: ['title'],
       exactIdField: 'id',
+      exactSlugField: 'slug',
       supportsUserIdFilter: true
     },
     operations: {
@@ -263,8 +265,11 @@ export const handler = async (
     throw new Error(`Looker SDK method "${methodName}" not found on client`);
   }
 
-  const allowedFields = opConfig.fields || [];
-  const fields = allowedFields.length > 0 && !allowedFields.includes('*') ? allowedFields.join(',') : undefined;
+  const { fields, injectedOwnerField } = resolveReadFieldsWithOwnerGuard(
+    opConfig.fields,
+    limitation.active,
+    meta.userIdParamName
+  );
 
   console.log(`[CRUD Backend] Executing "${action}" (${methodName}) on "${target}" for workflow: ${context.workflowId}`);
 
@@ -284,10 +289,14 @@ export const handler = async (
     }
 
     if (limitation.active && meta.userIdParamName && Array.isArray(items)) {
-      return items.filter(item => {
+      items = items.filter(item => {
         const ownerId = extractOwnerUserId(item, meta);
         return ownerId !== '' && limitation.userIds.includes(ownerId);
       });
+    }
+
+    if (injectedOwnerField && meta.userIdParamName && Array.isArray(items)) {
+      return items.map(item => stripInjectedOwnerField(item, meta.userIdParamName!));
     }
 
     return items;
@@ -329,6 +338,10 @@ export const handler = async (
       if (!allowed) {
         throw new Error(`403 Forbidden: Target ${meta.singular} does not belong to an allowed user scope`);
       }
+    }
+
+    if (injectedOwnerField && meta.userIdParamName && item && typeof item === 'object') {
+      return stripInjectedOwnerField(item, meta.userIdParamName);
     }
 
     return item;
@@ -440,6 +453,36 @@ export const handler = async (
 
 // --- Helper Functions ---
 
+function resolveReadFieldsWithOwnerGuard(
+  configuredFields: string[] | undefined,
+  limitationActive: boolean,
+  userIdParamName?: string
+): { fields?: string; injectedOwnerField: boolean } {
+  const allowedFields = configuredFields || [];
+  const hasExplicitFields = allowedFields.length > 0 && !allowedFields.includes('*');
+  const injectedOwnerField =
+    hasExplicitFields &&
+    limitationActive &&
+    Boolean(userIdParamName) &&
+    !allowedFields.includes(userIdParamName!);
+
+  const effectiveFieldsList = injectedOwnerField
+    ? [...allowedFields, userIdParamName!]
+    : allowedFields;
+
+  return {
+    fields: hasExplicitFields ? effectiveFieldsList.join(',') : undefined,
+    injectedOwnerField
+  };
+}
+
+function stripInjectedOwnerField<T>(item: T, ownerKey: string): T {
+  if (!item || typeof item !== 'object') return item;
+  const clone: any = { ...item };
+  delete clone[ownerKey];
+  return clone;
+}
+
 function escapeLikePattern(value: string): string {
   return value.replace(/[%_]/g, char => `\\${char}`);
 }
@@ -448,6 +491,26 @@ function looksLikeRecordId(query: string, target: string): boolean {
   if (/^\d+$/.test(query)) return true;
   if (target === 'dashboards' && /^[^\s]+::[^\s]+$/.test(query)) return true;
   return false;
+}
+
+function looksLikeSlug(query: string): boolean {
+  return query.length >= 2 && /^[A-Za-z0-9_-]+$/.test(query) && !/^\d+$/.test(query);
+}
+
+function unionByRecordKey(primaryFirst: any[], secondary: any[]): any[] {
+  const seen = new Set<string>();
+  const merged: any[] = [];
+  for (const item of [...primaryFirst, ...secondary]) {
+    const key =
+      item && item.id !== undefined && item.id !== null
+        ? `id:${String(item.id)}`
+        : JSON.stringify(item);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(item);
+    }
+  }
+  return merged;
 }
 
 async function executeSearchOperation(
@@ -479,18 +542,11 @@ async function executeSearchOperation(
     Number.isFinite(requestedOffset) && requestedOffset >= 0 ? Math.floor(requestedOffset) : 0;
 
   const query = String(payload?.query || '').trim();
-  const allowedFields = opConfig.fields || [];
-  const hasExplicitFields = allowedFields.length > 0 && !allowedFields.includes('*');
-  const injectedOwnerField =
-    hasExplicitFields &&
-    limitation.active &&
-    Boolean(meta.userIdParamName) &&
-    !allowedFields.includes(meta.userIdParamName!);
-
-  const effectiveFieldsList = injectedOwnerField
-    ? [...allowedFields, meta.userIdParamName!]
-    : allowedFields;
-  const fields = hasExplicitFields ? effectiveFieldsList.join(',') : undefined;
+  const { fields, injectedOwnerField } = resolveReadFieldsWithOwnerGuard(
+    opConfig.fields,
+    limitation.active,
+    meta.userIdParamName
+  );
 
   const searchParams: Record<string, any> = {
     limit: effectiveLimit + 1,
@@ -531,10 +587,41 @@ async function executeSearchOperation(
     }
   }
 
-  const rawResult = await sdk.ok(sdkMethod.call(sdk, searchParams));
+  const shouldRunSlugLookup =
+    offset === 0 && Boolean(searchConfig.exactSlugField) && Boolean(query) && looksLikeSlug(query);
+
+  const primaryPromise = sdk.ok(sdkMethod.call(sdk, searchParams));
+  const slugPromise = shouldRunSlugLookup
+    ? (() => {
+        const slugParams: Record<string, any> = {
+          [searchConfig.exactSlugField!]: query,
+          limit: 1
+        };
+        if (fields) {
+          slugParams.fields = fields;
+        }
+        if (restrictToSelfServerSide) {
+          slugParams.user_id = String(invokingUserId);
+        }
+        return sdk.ok(sdkMethod.call(sdk, slugParams));
+      })()
+    : Promise.resolve([]);
+
+  const [rawResult, rawSlugResult] = await Promise.all([primaryPromise, slugPromise]);
   const rawItems = Array.isArray(rawResult) ? rawResult : [];
-  const hasMore = rawItems.length > effectiveLimit;
+  const rawSlugItems = Array.isArray(rawSlugResult) ? rawSlugResult : [];
+  let hasMore = rawItems.length > effectiveLimit;
   let items = hasMore ? rawItems.slice(0, effectiveLimit) : rawItems;
+
+  if (rawSlugItems.length > 0) {
+    const merged = unionByRecordKey(rawSlugItems, items);
+    if (merged.length > effectiveLimit) {
+      hasMore = true;
+      items = merged.slice(0, effectiveLimit);
+    } else {
+      items = merged;
+    }
+  }
 
   if (limitation.active && meta.userIdParamName) {
     items = items.filter(item => {
@@ -544,12 +631,7 @@ async function executeSearchOperation(
   }
 
   if (injectedOwnerField && meta.userIdParamName) {
-    const ownerKey = meta.userIdParamName;
-    items = items.map(item => {
-      const clone = { ...item };
-      delete clone[ownerKey];
-      return clone;
-    });
+    items = items.map(item => stripInjectedOwnerField(item, meta.userIdParamName!));
   }
 
   return {
