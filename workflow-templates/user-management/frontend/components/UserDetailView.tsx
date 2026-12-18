@@ -209,7 +209,7 @@ export const UserDetailView: React.FC<UserDetailViewProps> = ({
     if (capabilities?.roles?.allow_view !== false) {
       tabs.push({ id: 'roles', label: 'Role Assignments' });
     }
-    if (capabilities?.user_attributes?.allow_view !== false) {
+    if (Boolean(capabilities?.user_attributes?.has_any_view_or_set)) {
       tabs.push({ id: 'attributes', label: 'User Attributes' });
     }
     if (capabilities?.folder_access?.allow_view !== false) {

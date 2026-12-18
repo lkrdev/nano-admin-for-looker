@@ -35,20 +35,28 @@ export interface RolesParameters {
 
 export type AttributeValueRuleType = 'any' | 'allowed_values' | 'must_match_admin' | 'must_match_scope_group';
 
-export interface AllowedAttributeRule {
+export interface UserAttributePolicy {
+  allow_view_values: boolean;
+  allow_set_values: boolean;
+  allow_clear_values: boolean;
+  value_rule: AttributeValueRuleType;
+  allowed_values?: string[];
+}
+
+export interface UserAttributeOverride extends UserAttributePolicy {
   name: string;
-  rule: AttributeValueRuleType;
-  values?: string[];
-  allow_delete?: boolean;
+  in_scope?: 'all' | string[];
 }
 
 export interface UserAttributesParameters {
-  allow_view: boolean;
-  allow_edit: boolean;
-  allow_delete: boolean;
-  blocked_attributes: string[];
-  allowed_attributes: AllowedAttributeRule[];
-  allow_all_non_blocked: boolean;
+  use_scope_prefix: boolean;
+  scope_prefix_attribute: string;
+  default_global: UserAttributePolicy;
+  default_in_scope: UserAttributePolicy | null;
+  attributes: UserAttributeOverride[];
+  has_any_view_or_set: boolean;
+  has_any_set: boolean;
+  has_any_clear: boolean;
 }
 
 export interface FolderAccessParameters {
@@ -159,54 +167,60 @@ export function normalizeParameters(rawParams: Record<string, any> = {}): Normal
   };
 
   const rawAttrs = rawParams.user_attributes || {};
-  const blockedAttributes = Array.isArray(rawAttrs.blocked_attributes)
-    ? rawAttrs.blocked_attributes.map((a: any) => String(a).trim()).filter(Boolean)
-    : [];
+  const useScopePrefix = Boolean(rawAttrs.use_scope_prefix);
+  const scopePrefixAttribute =
+    rawAttrs.scope_prefix_attribute !== undefined
+      ? String(rawAttrs.scope_prefix_attribute || '').trim()
+      : 'nano_admin_object_scope_prefix';
 
-  const rawAllowedAttrs = Array.isArray(rawAttrs.allowed_attributes) ? rawAttrs.allowed_attributes : [];
-  let allowAllNonBlocked = false;
-  const parsedAllowedRules: AllowedAttributeRule[] = [];
+  const defaultGlobal = normalizeAttributePolicy(rawAttrs.default_global);
+  const defaultInScope =
+    rawAttrs.default_in_scope && typeof rawAttrs.default_in_scope === 'object'
+      ? normalizeAttributePolicy(rawAttrs.default_in_scope)
+      : null;
 
-  for (const entry of rawAllowedAttrs) {
-    if (typeof entry === 'string') {
-      const trimmed = entry.trim();
-      if (trimmed === '*') {
-        allowAllNonBlocked = true;
-      } else if (trimmed) {
-        parsedAllowedRules.push({ name: trimmed, rule: 'any', allow_delete: true });
-      }
-    } else if (entry && typeof entry === 'object' && entry.name) {
-      const name = String(entry.name).trim();
-      if (name === '*') {
-        allowAllNonBlocked = true;
-      } else if (name) {
-        const rawRule = String(entry.rule || 'any').trim();
-        const rule: AttributeValueRuleType =
-          rawRule === 'must_match_admin' ||
-          rawRule === 'must_match_scope_group' ||
-          rawRule === 'allowed_values'
-            ? rawRule
-            : 'any';
-        const values = Array.isArray(entry.values)
-          ? entry.values.map((v: any) => String(v))
-          : undefined;
-        parsedAllowedRules.push({
-          name,
-          rule,
-          values,
-          allow_delete: Boolean(entry.allow_delete)
-        });
+  const rawOverrides = Array.isArray(rawAttrs.attributes) ? rawAttrs.attributes : [];
+  const parsedOverrides: UserAttributeOverride[] = [];
+  for (const entry of rawOverrides) {
+    if (!entry || typeof entry !== 'object' || !entry.name) continue;
+    const name = String(entry.name).trim();
+    if (!name) continue;
+    let inScope: 'all' | string[] | undefined;
+    if (typeof entry.in_scope === 'string' && entry.in_scope.trim().toLowerCase() === 'all') {
+      inScope = 'all';
+    } else if (Array.isArray(entry.in_scope)) {
+      const normalizedPrefixes = entry.in_scope
+        .map((p: any) => String(p || '').trim())
+        .filter(Boolean);
+      if (normalizedPrefixes.length > 0) {
+        inScope = normalizedPrefixes;
       }
     }
+    parsedOverrides.push({
+      name,
+      ...(inScope !== undefined ? { in_scope: inScope } : {}),
+      ...normalizeAttributePolicy(entry)
+    });
   }
 
+  const activePolicies: UserAttributePolicy[] = [
+    defaultGlobal,
+    ...(useScopePrefix && defaultInScope ? [defaultInScope] : []),
+    ...parsedOverrides
+  ];
+  const hasAnyViewOrSet = activePolicies.some((p) => p.allow_view_values || p.allow_set_values);
+  const hasAnySet = activePolicies.some((p) => p.allow_set_values);
+  const hasAnyClear = activePolicies.some((p) => p.allow_set_values && p.allow_clear_values);
+
   const user_attributes: UserAttributesParameters = {
-    allow_view: rawAttrs.allow_view !== undefined ? Boolean(rawAttrs.allow_view) : true,
-    allow_edit: Boolean(rawAttrs.allow_edit),
-    allow_delete: Boolean(rawAttrs.allow_delete),
-    blocked_attributes: blockedAttributes,
-    allowed_attributes: parsedAllowedRules,
-    allow_all_non_blocked: allowAllNonBlocked
+    use_scope_prefix: useScopePrefix,
+    scope_prefix_attribute: scopePrefixAttribute,
+    default_global: defaultGlobal,
+    default_in_scope: defaultInScope,
+    attributes: parsedOverrides,
+    has_any_view_or_set: hasAnyViewOrSet,
+    has_any_set: hasAnySet,
+    has_any_clear: hasAnyClear
   };
 
   const rawFolder = rawParams.folder_access || {};
@@ -234,5 +248,27 @@ export function normalizeParameters(rawParams: Record<string, any> = {}): Normal
     user_attributes,
     folder_access,
     telemetry
+  };
+}
+
+function normalizeAttributePolicy(raw: any): UserAttributePolicy {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawRule = String(src.value_rule || 'any').trim();
+  const valueRule: AttributeValueRuleType =
+    rawRule === 'must_match_admin' ||
+    rawRule === 'must_match_scope_group' ||
+    rawRule === 'allowed_values'
+      ? rawRule
+      : 'any';
+  const allowedValues = Array.isArray(src.allowed_values)
+    ? src.allowed_values.map((v: any) => String(v))
+    : undefined;
+
+  return {
+    allow_view_values: Boolean(src.allow_view_values),
+    allow_set_values: Boolean(src.allow_set_values),
+    allow_clear_values: Boolean(src.allow_clear_values),
+    value_rule: valueRule,
+    ...(allowedValues !== undefined ? { allowed_values: allowedValues } : {})
   };
 }
