@@ -19,6 +19,10 @@ function makeMockRes() {
     json(payload: any) {
       this.body = payload;
       return this;
+    },
+    end() {
+      this.ended = true;
+      return this;
     }
   };
   return res;
@@ -79,18 +83,18 @@ test('handleCacheInvalidation fails closed when CACHE_INVALIDATION_SECRET_SHA256
       { method: 'POST', headers: {}, body: { instanceHost: 'host-a.looker.app' }, query: {} } as any,
       resHostA
     );
-    assert.equal(resHostA.statusCode, 200);
-    assert.equal(resHostA.body.scope, 'host-a.looker.app');
-    assert.equal(resHostA.body.cleared_entries, 1);
+    assert.equal(resHostA.statusCode, 204);
+    assert.equal(resHostA.body, null);
+    assert.equal(clearWorkflowCache('host-a.looker.app'), 0);
 
     const resAll = makeMockRes();
     handleCacheInvalidation(
       { method: 'POST', headers: {}, body: {}, query: {} } as any,
       resAll
     );
-    assert.equal(resAll.statusCode, 200);
-    assert.equal(resAll.body.scope, 'all');
-    assert.equal(resAll.body.cleared_entries, 1);
+    assert.equal(resAll.statusCode, 204);
+    assert.equal(resAll.body, null);
+    assert.equal(clearWorkflowCache(), 0);
   } finally {
     clearWorkflowCache();
     if (prevHash === undefined) {
@@ -134,8 +138,9 @@ test('handleCacheInvalidation enforces CACHE_INVALIDATION_SECRET_SHA256 when con
       { method: 'POST', headers: { 'x-cache-invalidation-secret': rawSecret }, body: {}, query: {} } as any,
       resValidHeader
     );
-    assert.equal(resValidHeader.statusCode, 200);
-    assert.equal(resValidHeader.body.cleared_entries, 1);
+    assert.equal(resValidHeader.statusCode, 204);
+    assert.equal(resValidHeader.body, null);
+    assert.equal(clearWorkflowCache(), 0);
 
     setCachedWorkflows('host-b.looker.app', { workflows: [] }, 60_000);
     const resValidBearer = makeMockRes();
@@ -143,8 +148,9 @@ test('handleCacheInvalidation enforces CACHE_INVALIDATION_SECRET_SHA256 when con
       { method: 'POST', headers: { authorization: `Bearer ${rawSecret}` }, body: {}, query: {} } as any,
       resValidBearer
     );
-    assert.equal(resValidBearer.statusCode, 200);
-    assert.equal(resValidBearer.body.cleared_entries, 1);
+    assert.equal(resValidBearer.statusCode, 204);
+    assert.equal(resValidBearer.body, null);
+    assert.equal(clearWorkflowCache(), 0);
 
     // Malformed non-hex hash fails closed
     process.env.CACHE_INVALIDATION_SECRET_SHA256 = 'not-a-valid-sha256';

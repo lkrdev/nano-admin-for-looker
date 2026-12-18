@@ -77,10 +77,8 @@ export function handleCacheInvalidation(req: ff.Request, res: ff.Response): void
   const targetHost = rawHost ? sanitizeLookerHost(String(rawHost)) : '';
 
   const clearedEntries = clearWorkflowCache(targetHost || undefined);
-  res.status(200).json({
-    success: true,
-    scope: targetHost || 'all',
-    cleared_entries: clearedEntries,
-    timestamp: new Date().toISOString()
-  });
+  console.log(
+    `[Cache Invalidation] Cleared ${clearedEntries} cached index.md entry(s) (scope: ${targetHost || 'all'}).`
+  );
+  res.status(204).end();
 }
