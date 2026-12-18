@@ -1,13 +1,59 @@
 {
   "name": "Kill Long-Running Queries",
-  "description": "Scans and terminates running Looker queries exceeding a specified runtime threshold.",
-  "version": "1.0.0",
-  "mount_type": "card",
+  "description": "Preview, filter, and terminate running Looker queries within configured runtime, user, model, connection, and source boundaries.",
+  "version": "0.1.0",
+  "mount_type": "page",
   "parameters": {
     "min_runtime_seconds": {
       "type": "number",
-      "description": "Threshold in seconds to qualify a query as long-running (default: 600)",
+      "description": "Hard lower bound in seconds for queries eligible to be previewed or killed (default: 600)",
       "default": 600
+    },
+    "max_runtime_seconds": {
+      "type": "number",
+      "description": "Optional hard upper bound in seconds for eligible queries"
+    },
+    "default_min_runtime_seconds": {
+      "type": "number",
+      "description": "Optional default runtime filter in seconds (clamped >= min_runtime_seconds)"
+    },
+    "default_max_runtime_seconds": {
+      "type": "number",
+      "description": "Optional default upper runtime filter in seconds"
+    },
+    "allowed_models": {
+      "type": "array",
+      "description": "Optional static allowlist of LookML model names eligible to be previewed or killed"
+    },
+    "allowed_connections": {
+      "type": "array",
+      "description": "Optional static allowlist of Looker database connection names eligible to be previewed or killed"
+    },
+    "filter_options_mode": {
+      "type": "string",
+      "enum": ["in_scope_queries", "all_allowed"],
+      "default": "in_scope_queries",
+      "description": "Controls Model and Connection filter dropdown options: 'in_scope_queries' (default) surfaces only values present in the user's eligible running queries; 'all_allowed' surfaces all configured allowed_models/allowed_connections immediately (falling back to in-scope queries when an allowlist is omitted)"
+    },
+    "exclude_sources": {
+      "type": "array",
+      "description": "Optional list of query sources to exclude (e.g. ['scheduled_task']); empty by default"
+    },
+    "default_model": {
+      "type": "string",
+      "description": "Optional default model filter pre-applied on page load"
+    },
+    "default_connection": {
+      "type": "string",
+      "description": "Optional default connection filter pre-applied on page load"
+    },
+    "default_source": {
+      "type": "string",
+      "description": "Optional default source filter pre-applied on page load"
+    },
+    "user_id_limitation": {
+      "type": "object",
+      "description": "Optional user scope restriction (mode: none | self | scope_groups | scope_groups_minus_privileged | exclude_privileged)"
     }
   }
 }

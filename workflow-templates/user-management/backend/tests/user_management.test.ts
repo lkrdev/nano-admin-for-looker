@@ -227,9 +227,8 @@ test('user-management: create_user pre-checks duplicates, enforces Scope Group a
     profile: { allow_create: true },
     credentials: { allow_email_credentials: true },
     user_attributes: {
-      allow_edit: true,
-      allowed_attributes: [
-        { name: 'department', rule: 'must_match_admin' }
+      attributes: [
+        { name: 'department', allow_view_values: true, allow_set_values: true, value_rule: 'must_match_admin' }
       ]
     }
   };
@@ -427,14 +426,15 @@ test('user-management: user_attributes hard-blocks system/challenge/scope attrib
 
   const params = {
     user_attributes: {
-      allow_view: true,
-      allow_edit: true,
-      blocked_attributes: ['restricted_flag'],
-      allowed_attributes: [
-        { name: 'restricted_flag', rule: 'any' }, // Should still be blocked because blocked_attributes wins!
-        { name: 'department', rule: 'must_match_admin' },
-        { name: 'region', rule: 'must_match_scope_group' },
-        { name: 'tenant_api_key', rule: 'any' } // value_is_hidden: true
+      default_global: {
+        allow_view_values: true,
+        allow_set_values: false
+      },
+      attributes: [
+        { name: 'restricted_flag', allow_view_values: true, allow_set_values: false },
+        { name: 'department', allow_view_values: true, allow_set_values: true, value_rule: 'must_match_admin' },
+        { name: 'region', allow_view_values: true, allow_set_values: true, value_rule: 'must_match_scope_group' },
+        { name: 'tenant_api_key', allow_view_values: false, allow_set_values: true, value_rule: 'any' } // value_is_hidden: true
       ]
     }
   };
@@ -451,7 +451,7 @@ test('user-management: user_attributes hard-blocks system/challenge/scope attrib
     /not found or is blocked/i
   );
 
-  // 2. blocked_attributes takes precedence over allowed_attributes
+  // 2. Explicitly non-editable attribute override blocks set_user_attribute
   await assert.rejects(
     async () =>
       await handler(ctx, 'set_user_attribute', {
@@ -459,7 +459,7 @@ test('user-management: user_attributes hard-blocks system/challenge/scope attrib
         attribute_id: 'attr_blocked',
         value: 'yes'
       }),
-    /403 Forbidden: User attribute "restricted_flag" is not editable in this workflow/i
+    /403 Forbidden: Setting values for user attribute "restricted_flag" is not permitted/i
   );
 
   // 3. must_match_admin rejects value that does not match admin's value ('Marketing')
@@ -795,36 +795,34 @@ test('user-management: user_attributes deletion requires allow_delete and defaul
     }
   });
 
-  // 1. Default allow_delete (false) blocks all attribute deletions
+  // 1. Default allow_clear_values (false) blocks all attribute clears
   const ctxNoDelete = makeContext(sdk, {
     user_attributes: {
-      allow_view: true,
-      allow_edit: true,
-      allowed_attributes: ['timezone', { name: 'region', rule: 'allowed_values', values: ['US'], allow_delete: true }]
+      attributes: [
+        { name: 'timezone', allow_view_values: true, allow_set_values: true },
+        { name: 'region', allow_view_values: true, allow_set_values: true, value_rule: 'allowed_values', allowed_values: ['US'] }
+      ]
     }
   }, '100');
 
   await assert.rejects(
     async () => await handler(ctxNoDelete, 'delete_user_attribute', { user_id: '200', attribute_id: 'ua_plain' }),
-    /403 Forbidden: Deleting user attribute overrides is not permitted/i
+    /403 Forbidden: Clearing user attribute overrides is not permitted/i
   );
   await assert.rejects(
     async () => await handler(ctxNoDelete, 'delete_user_attribute', { user_id: '200', attribute_id: 'ua_opt_in' }),
-    /403 Forbidden: Deleting user attribute overrides is not permitted/i
+    /403 Forbidden: Clearing user attribute overrides is not permitted/i
   );
   assert.equal(deleteCalls, 0);
 
-  // 2. With user_attributes.allow_delete: true, rule objects still default allow_delete to false (even rule: 'any')
+  // 2. Clearing requires explicit allow_clear_values: true (and allow_set_values: true) on the resolved policy
   const ctxWithDelete = makeContext(sdk, {
     user_attributes: {
-      allow_view: true,
-      allow_edit: true,
-      allow_delete: true,
-      allowed_attributes: [
-        'timezone',
-        { name: 'dept', rule: 'any' },
-        { name: 'access_level', rule: 'allowed_values', values: ['read-only'] },
-        { name: 'region', rule: 'allowed_values', values: ['US'], allow_delete: true }
+      attributes: [
+        { name: 'timezone', allow_view_values: true, allow_set_values: true, allow_clear_values: true },
+        { name: 'dept', allow_view_values: true, allow_set_values: true, value_rule: 'any' },
+        { name: 'access_level', allow_view_values: true, allow_set_values: true, value_rule: 'allowed_values', allowed_values: ['read-only'] },
+        { name: 'region', allow_view_values: true, allow_set_values: true, allow_clear_values: true, value_rule: 'allowed_values', allowed_values: ['US'] }
       ]
     }
   }, '100');
@@ -870,10 +868,9 @@ test('user-management: create_user enforces restricted user_attributes (allowed_
   const ctx = makeContext(sdk, {
     profile: { allow_create: true },
     user_attributes: {
-      allow_edit: true,
-      allowed_attributes: [
-        { name: 'access_level', rule: 'allowed_values', values: ['read-only'] },
-        { name: 'tenant', rule: 'must_match_scope_group' }
+      attributes: [
+        { name: 'access_level', allow_view_values: true, allow_set_values: true, value_rule: 'allowed_values', allowed_values: ['read-only'] },
+        { name: 'tenant', allow_view_values: true, allow_set_values: true, value_rule: 'must_match_scope_group' }
       ]
     }
   }, '100');
@@ -1678,4 +1675,186 @@ test('user-management: single-user actions verify scope directly without calling
     async () => await handler(ctx, 'get_user_folder_access', { user_id: '999' }),
     /403 Forbidden/
   );
+});
+
+test('user-management: user_attributes 3-tier policy resolution (attributes[] -> default_in_scope -> default_global), fail-closed prefix, and write-only', async () => {
+  const setCalls: Array<{ userId: string; attrId: string; value: string }> = [];
+
+  // 1. Default config (empty user_attributes) locks everything down (use_scope_prefix: false, all permissions false)
+  const sdkMissingAttr = buildMockLookerSdk({
+    all_user_attributes: async () => [
+      { id: 'attr_scope', name: 'nano_admin_is_workflow_scope_group', is_system: false, value_is_hidden: false },
+      { id: 'ua_a1', name: 'tenant_a_region', label: 'Tenant A Region', type: 'string', is_system: false, value_is_hidden: false }
+    ]
+  });
+  const ctxDefaultEmpty = makeContext(sdkMissingAttr, {}, '100');
+  await assert.rejects(
+    async () => await handler(ctxDefaultEmpty, 'get_user_attributes', { user_id: '200' }),
+    /not permitted/i
+  );
+
+  // 2. With use_scope_prefix: true, missing prefix attribute or wildcard "*" fails closed to default_global (all false)
+  const ctxMissingAttr = makeContext(
+    sdkMissingAttr,
+    {
+      user_attributes: {
+        use_scope_prefix: true,
+        default_in_scope: { allow_view_values: true, allow_set_values: true }
+      }
+    },
+    '100'
+  );
+  const missingRes = await handler(ctxMissingAttr, 'get_user_attributes', { user_id: '200' });
+  assert.equal(missingRes.use_scope_prefix, true);
+  assert.deepEqual(missingRes.scope_prefixes, []);
+  assert.equal(missingRes.attributes.length, 0);
+  await assert.rejects(
+    async () => await handler(ctxMissingAttr, 'set_user_attribute', { user_id: '200', attribute_id: 'ua_a1', value: 'us' }),
+    /not found or is blocked/i
+  );
+
+  const sdkWildcard = buildMockLookerSdk({
+    all_user_attributes: async () => [
+      { id: 'attr_scope', name: 'nano_admin_is_workflow_scope_group', is_system: false, value_is_hidden: false },
+      { id: 'attr_prefix', name: 'nano_admin_object_scope_prefix', is_system: false, value_is_hidden: false },
+      { id: 'ua_a1', name: 'tenant_a_region', label: 'Tenant A Region', type: 'string', is_system: false, value_is_hidden: false }
+    ],
+    all_user_attribute_group_values: async (attrId: string) => {
+      if (attrId === 'attr_scope') return [{ group_id: '10', value: 'yes' }];
+      if (attrId === 'attr_prefix') return [{ group_id: '10', value: '*' }];
+      return [];
+    }
+  });
+  const ctxWildcard = makeContext(
+    sdkWildcard,
+    {
+      user_attributes: {
+        use_scope_prefix: true,
+        default_in_scope: { allow_view_values: true, allow_set_values: true }
+      }
+    },
+    '100'
+  );
+  const wildcardRes = await handler(ctxWildcard, 'get_user_attributes', { user_id: '200' });
+  assert.equal(wildcardRes.attributes.length, 0);
+
+  // 3. Full 3-tier test:
+  //    - default_in_scope allows view+set on tenant_a_*
+  //    - attributes[] explicitly denies tenant_a_secret (hides existence)
+  //    - attributes[] allows global "locale" (unconditional) and "legacy_flag" (scoped to tenant_a_)
+  //    - attributes[] configures "write_only_key" as write-only (allow_view_values: false, allow_set_values: true)
+  //    - default_global stays all-false so tenant_b_region and tenant_id stay completely hidden
+  const sdkWithPrefix = buildMockLookerSdk({
+    all_user_attributes: async () => [
+      { id: 'attr_scope', name: 'nano_admin_is_workflow_scope_group', is_system: false, value_is_hidden: false },
+      { id: 'attr_prefix', name: 'nano_admin_object_scope_prefix', is_system: false, value_is_hidden: false },
+      { id: 'ua_a1', name: 'tenant_a_region', label: 'Tenant A Region', type: 'string', is_system: false, value_is_hidden: false },
+      { id: 'ua_a2', name: 'tenant_a_secret', label: 'Tenant A Secret', type: 'string', is_system: false, value_is_hidden: false },
+      { id: 'ua_b1', name: 'tenant_b_region', label: 'Tenant B Region', type: 'string', is_system: false, value_is_hidden: false },
+      { id: 'ua_global', name: 'tenant_id', label: 'Tenant ID', type: 'string', is_system: false, value_is_hidden: false },
+      { id: 'ua_locale', name: 'locale', label: 'Locale', type: 'string', is_system: true, value_is_hidden: false },
+      { id: 'ua_sys_other', name: 'models_dir', label: 'Models Dir', type: 'string', is_system: true, value_is_hidden: false },
+      { id: 'ua_legacy', name: 'legacy_flag', label: 'Legacy Flag', type: 'string', is_system: false, value_is_hidden: false },
+      { id: 'ua_wo', name: 'write_only_key', label: 'Write Only Key', type: 'string', is_system: false, value_is_hidden: false }
+    ],
+    all_user_attribute_group_values: async (attrId: string) => {
+      if (attrId === 'attr_scope') return [{ group_id: '10', value: 'yes' }, { group_id: '99', value: 'yes' }];
+      if (attrId === 'attr_prefix') return [{ group_id: '10', value: 'tenant_a_' }, { group_id: '99', value: 'tenant_b_' }];
+      return [];
+    },
+    user_attribute_user_values: async () => [
+      { user_attribute_id: 'ua_a1', value: 'US', source: 'From Group "All Users"' },
+      { user_attribute_id: 'ua_wo', value: 'top-secret', source: 'User Setting' }
+    ],
+    set_user_attribute_user_value: async (userId: string, attrId: string, body: any) => {
+      setCalls.push({ userId, attrId, value: body.value });
+      return {};
+    }
+  });
+
+  const ctx3Tier = makeContext(
+    sdkWithPrefix,
+    {
+      user_attributes: {
+        use_scope_prefix: true,
+        default_in_scope: {
+          allow_view_values: true,
+          allow_set_values: true,
+          allow_clear_values: true,
+          value_rule: 'any'
+        },
+        attributes: [
+          { name: 'tenant_a_secret', allow_view_values: false, allow_set_values: false },
+          { name: 'tenant_b_region', allow_view_values: true, allow_set_values: true }, // in_scope omitted -> must NOT leak to tenant_a_ admin!
+          { name: 'locale', in_scope: 'all', allow_view_values: true, allow_set_values: true, value_rule: 'allowed_values', allowed_values: ['en_US', 'fr_FR'] },
+          { name: 'legacy_flag', in_scope: ['tenant_a_'], allow_view_values: true, allow_set_values: false },
+          { name: 'write_only_key', in_scope: 'all', allow_view_values: false, allow_set_values: true, value_rule: 'any' }
+        ]
+      }
+    },
+    '100'
+  );
+
+  const res = await handler(ctx3Tier, 'get_user_attributes', { user_id: '200' });
+  assert.deepEqual(res.scope_prefixes, ['tenant_a_']);
+  assert.deepEqual(
+    res.attributes.map((a: any) => a.name),
+    ['tenant_a_region', 'locale', 'legacy_flag', 'write_only_key']
+  );
+
+  // Group named "All Users" must NOT be flagged as has_user_override; "User Setting" MUST be flagged
+  const a1 = res.attributes.find((a: any) => a.name === 'tenant_a_region');
+  assert.equal(a1.source, 'From Group "All Users"');
+  assert.equal(a1.has_user_override, false);
+  assert.equal(a1.editable, true);
+
+  // Write-only attribute masks current_value even when Looker value_is_hidden is false
+  const wo = res.attributes.find((a: any) => a.name === 'write_only_key');
+  assert.equal(wo.can_view_value, false);
+  assert.equal(wo.current_value, null);
+  assert.equal(wo.has_user_override, true);
+  assert.equal(wo.editable, true);
+
+  // Permitted writes succeed; denied/out-of-scope/invalid-rule writes are rejected
+  await handler(ctx3Tier, 'set_user_attribute', { user_id: '200', attribute_id: 'ua_a1', value: 'EMEA' });
+  await handler(ctx3Tier, 'set_user_attribute', { user_id: '200', attribute_id: 'ua_locale', value: 'fr_FR' });
+  assert.equal(setCalls.length, 2);
+
+  await assert.rejects(
+    async () => await handler(ctx3Tier, 'set_user_attribute', { user_id: '200', attribute_id: 'ua_locale', value: 'de_DE' }),
+    /403 Forbidden/i
+  );
+  await assert.rejects(
+    async () => await handler(ctx3Tier, 'set_user_attribute', { user_id: '200', attribute_id: 'ua_a2', value: 'x' }),
+    /not found or is blocked/i
+  );
+  await assert.rejects(
+    async () => await handler(ctx3Tier, 'set_user_attribute', { user_id: '200', attribute_id: 'ua_b1', value: 'US' }),
+    /not found or is blocked/i
+  );
+  await assert.rejects(
+    async () => await handler(ctx3Tier, 'set_user_attribute', { user_id: '200', attribute_id: 'ua_global', value: 'tenant_b' }),
+    /not found or is blocked/i
+  );
+  await assert.rejects(
+    async () => await handler(ctx3Tier, 'set_user_attribute', { user_id: '200', attribute_id: 'ua_legacy', value: 'on' }),
+    /403 Forbidden/i
+  );
+
+  // 4. Omitted default_in_scope falls through to default_global, while implicit default_system still hides unconfigured is_system attributes (models_dir)
+  const ctxFallthrough = makeContext(
+    sdkWithPrefix,
+    {
+      user_attributes: {
+        use_scope_prefix: true,
+        default_global: { allow_view_values: true, allow_set_values: false }
+      }
+    },
+    '100'
+  );
+  const fallthroughRes = await handler(ctxFallthrough, 'get_user_attributes', { user_id: '200' });
+  const fallthroughNames = fallthroughRes.attributes.map((a: any) => a.name);
+  assert.ok(fallthroughNames.includes('tenant_a_region'), 'omitted default_in_scope falls through to default_global');
+  assert.ok(!fallthroughNames.includes('models_dir'), 'implicit default_system blocks is_system attributes from default_global');
+  assert.ok(!fallthroughNames.includes('locale'), 'implicit default_system blocks locale when not explicitly listed in attributes[]');
 });

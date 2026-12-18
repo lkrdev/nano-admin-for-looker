@@ -27,6 +27,8 @@ export const UserAttributesTab: React.FC<UserAttributesTabProps> = ({
 
   const attributes = attrsData?.attributes || [];
   const allowEdit = Boolean(attrsData?.allow_edit);
+  const useScopePrefix = Boolean(attrsData?.use_scope_prefix);
+  const scopePrefixes: string[] = Array.isArray(attrsData?.scope_prefixes) ? attrsData.scope_prefixes : [];
 
   useEffect(handleFetchAttributes, [userId]);
 
@@ -60,10 +62,25 @@ export const UserAttributesTab: React.FC<UserAttributesTabProps> = ({
         </h3>
         <p style={{ margin: '0 0 14px 0', fontSize: '12px', color: '#64748b' }}>
           Manage user-level attribute overrides allowed by workflow policy. Hidden attributes can be set as write-only values.
+          {useScopePrefix && scopePrefixes.length > 0 && (
+            <span>
+              {' '}Scoped to prefix{scopePrefixes.length > 1 ? 'es' : ''}:{' '}
+              {scopePrefixes.map((p, idx) => (
+                <React.Fragment key={p}>
+                  {idx > 0 ? ', ' : ''}
+                  <code>{p}</code>
+                </React.Fragment>
+              ))}
+            </span>
+          )}
         </p>
 
         {attributes.length === 0 ? (
-          <div style={{ fontSize: '13px', color: '#64748b' }}>No user attributes available.</div>
+          <div style={{ fontSize: '13px', color: '#64748b' }}>
+            {useScopePrefix && scopePrefixes.length === 0
+              ? 'No user attributes available (no scope prefix is configured on your active Scope Group).'
+              : 'No user attributes available.'}
+          </div>
         ) : (
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
             <thead>
@@ -81,7 +98,12 @@ export const UserAttributesTab: React.FC<UserAttributesTabProps> = ({
                   <td style={{ padding: '10px 12px' }}>
                     <div style={{ fontWeight: 600 }}>{attr.label}</div>
                     <div style={{ fontSize: '11px', color: '#64748b' }}>
-                      <code>{attr.name}</code> {attr.value_is_hidden && '• [Hidden Value]'}
+                      <code>{attr.name}</code>{' '}
+                      {attr.value_is_hidden
+                        ? '• [Hidden Value]'
+                        : attr.can_view_value === false
+                          ? '• [Write-Only]'
+                          : null}
                     </div>
                   </td>
                   <td style={{ padding: '10px 12px' }}>
@@ -125,9 +147,13 @@ export const UserAttributesTab: React.FC<UserAttributesTabProps> = ({
                         </select>
                       ) : (
                         <input
-                          type={attr.value_is_hidden ? 'password' : 'text'}
+                          type={attr.value_is_hidden || attr.can_view_value === false ? 'password' : 'text'}
                           value={draftValues[attr.id] ?? ''}
-                          placeholder={attr.value_is_hidden ? '•••••••• (Write new value)' : 'Enter value...'}
+                          placeholder={
+                            attr.value_is_hidden || attr.can_view_value === false
+                              ? '•••••••• (Write new value)'
+                              : 'Enter value...'
+                          }
                           onChange={(e) => handleDraftChange(attr.id, e.target.value)}
                           disabled={actionLoading}
                           style={{ ...inputStyle, padding: '5px 8px', fontSize: '12px' }}
@@ -135,7 +161,9 @@ export const UserAttributesTab: React.FC<UserAttributesTabProps> = ({
                       )
                     ) : (
                       <span style={{ color: '#334155', fontFamily: 'monospace', fontSize: '12px' }}>
-                        {attr.value_is_hidden ? '••••••••' : attr.current_value ?? '—'}
+                        {attr.value_is_hidden || attr.can_view_value === false
+                          ? '••••••••'
+                          : attr.current_value ?? '—'}
                       </span>
                     )}
                   </td>

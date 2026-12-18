@@ -1,17 +1,17 @@
 {
   "name": "CRUD Workflow Template",
-  "description": "A reusable CRUD workflow template that can list, read, create, and update Looker objects.",
-  "version": "1.0.0",
+  "description": "A reusable CRUD workflow template that can list, search, read, create, update, and delete Looker objects.",
+  "version": "0.1.0",
   "mount_type": "page",
   "parameters": {
     "target_object": {
       "type": "string",
-      "description": "The Looker API object type (e.g. 'users', 'connections')",
+      "description": "The Looker API object type (e.g. 'users', 'connections', 'dashboards')",
       "required": true
     },
     "supported_operations": {
       "type": "array",
-      "description": "List of operations supported by this instantiation",
+      "description": "List of operations supported by this instantiation (e.g. 'list', 'search', 'read', 'create', 'update', 'delete')",
       "items": {
         "type": "object",
         "properties": {
@@ -26,6 +26,10 @@
           },
           "values": {
             "type": "object"
+          },
+          "limit": {
+            "type": "number",
+            "description": "For 'search', maximum number of records returned per page (default: 25, max: 100)."
           }
         }
       }

@@ -34,8 +34,8 @@ Example `manifest.json`:
 ```json
 {
   "name": "CRUD Workflow Template",
-  "description": "A reusable CRUD workflow template that can list, read, create, and update Looker objects.",
-  "version": "1.0.0",
+  "description": "A reusable CRUD workflow template that can list, search, read, create, update, and delete Looker objects.",
+  "version": "0.1.0",
   "parameters": {
     "target_object": {
       "type": "string",
@@ -48,9 +48,9 @@ Example `manifest.json`:
       "items": {
         "type": "object",
         "properties": {
-          "name": { "type": "string" }, 
+          "name": { "type": "string" },
           "fields": { "type": "array", "items": { "type": "string" } },
-          "values": { "type": "object" }//TODO: values should be specific to/nested under fields.
+          "values": { "type": "object" }
         }
       }
     }

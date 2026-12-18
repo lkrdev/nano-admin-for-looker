@@ -10,7 +10,7 @@ Delegated user administration for Looker. Enables scoped admins to view and mana
 | [2. Profile & Lifecycle](#2-profile--lifecycle-profile) | `profile` | Always visible for in-scope users | All `false` |
 | [3. Group Memberships](#3-group-memberships-groups) | `groups` | `allow_view: true` | `allow_edit: false` |
 | [4. Role Assignments](#4-role-assignments-roles) | `roles` | `allow_view: true` | `allow_edit: false` |
-| [5. User Attributes](#5-user-attributes-user_attributes) | `user_attributes` | `allow_view: true` | `allow_edit: false`, `allow_delete: false` |
+| [5. User Attributes](#5-user-attributes-user_attributes) | `user_attributes` | All `false` (hidden) | All `false` |
 | [6. Folder & Content Access](#6-folder--content-access-folder_access) | `folder_access` | `allow_view: true` | `allow_edit: false` |
 | [7. Credentials & Sessions](#7-credentials--sessions-credentials) | `credentials` | Visible on Profile & Security tab | All `false` |
 | [8. Telemetry & Scheduled Plans](#8-telemetry--scheduled-plans-telemetry) | `telemetry` | `allow_view_metrics: true` | `allow_manage_schedules: false` |
@@ -127,34 +127,45 @@ Views direct and group-inherited roles and updates direct role assignments on an
 
 ### 5. User Attributes (`user_attributes`)
 
-Views, sets, and clears user-level attribute overrides subject to attribute allowlists, blocklists, and value rules.
+Views, sets, and clears user-level attribute values (overrides) using a 4-stage policy chain (`matched attributes[]` → `implicit default_system` → `default_in_scope` → `default_global`). All permissions default to `false`, hiding attributes completely unless explicitly enabled.
 
 - **Parameters**
-  - `allow_view` *(default: `true`)* — Show the User Attributes tab.
-  - `allow_edit` *(default: `false`)* — Set user-level attribute overrides.
-  - `allow_delete` *(default: `false`)* — Clear user-level attribute overrides (reverts to group/default value).
-  - `blocked_attributes` *(default: `[]`)* — Attribute names that cannot be edited.
-  - `allowed_attributes` *(default: `[]`)* — Attributes permitted for editing, accepting any mix of:
-    - `"*"`: Wildcard allowing all non-blocked attributes.
-    - `"attribute_name"`: String shorthand (`rule: "any"`, rule-level `allow_delete: true`).
-    - `{ name, rule, values?, allow_delete? }`: Rule object (rule-level `allow_delete` defaults to `false`).
+  - `use_scope_prefix` *(default: `false`)* — When `true`, matches Looker user attribute names against prefixes set on the admin's active Scope Group(s) via `scope_prefix_attribute` and applies `default_in_scope` to matching attributes.
+  - `scope_prefix_attribute` *(default: `"nano_admin_object_scope_prefix"`)* — Name of the Looker user attribute set on Scope Groups holding the tenant's allowed attribute prefix (for example, `tenant_a_`). Used when `use_scope_prefix: true`.
+  - `default_global` *(optional policy object; all permissions default to `false`)* — Fallback policy applied to attributes that do not match an entry in `attributes[]` or an active Scope Group prefix.
+  - `default_in_scope` *(optional policy object; when omitted, falls through to `default_global`)* — Policy applied to non-system attributes whose name starts with an active Scope Group prefix when `use_scope_prefix: true`.
+  - `attributes` *(default: `[]`)* — Exact-name per-attribute policy overrides (highest precedence). Each entry uses the same policy fields below, plus:
+    - `name` *(required, string)* — Exact Looker user attribute name.
+    - `in_scope` *(optional, `string[] | "all"`)* — Controls when this override applies while `use_scope_prefix: true`:
+      - **Omitted (default)**: Safe intersection — applies only when the attribute's name starts with one of the admin's active Scope Group prefixes.
+      - **`["<prefix>", ...]`**: Unions this attribute into scope for admins whose active Scope Group(s) hold at least one of the listed prefixes (useful for legacy non-prefixed attributes belonging to a specific tenant).
+      - **`"all"`**: Unions this attribute into scope for all authorized admins on the workflow regardless of prefix (useful for globally editable attributes like `locale`).
+  - **Policy Object Fields** (shared identically by `default_global`, `default_in_scope`, and every `attributes[]` entry):
+    - `allow_view_values` *(default: `false`)* — Show the attribute, its effective value (unless hidden in Looker), and its inheritance `Source` (`User`, `Group <Name>`, or `Default`).
+    - `allow_set_values` *(default: `false`)* — Allow setting user-level value overrides. When `allow_set_values: true` and `allow_view_values: false`, the attribute operates as **write-only** (its current value is masked).
+    - `allow_clear_values` *(default: `false`)* — Allow clearing user-level overrides so the user reverts to their group/default value (requires `allow_set_values: true`).
+    - `value_rule` *(default: `"any"`)* — Value constraint applied when setting values: `"any"`, `"allowed_values"`, `"must_match_admin"`, or `"must_match_scope_group"`.
+    - `allowed_values` *(optional, string[])* — Permitted values when `value_rule: "allowed_values"`.
 - **Capabilities**
-  - Lists non-system, non-hard-blocked attributes with current value, source (User, Group, Default), active rule, and edit/clear actions.
-  - Supports hidden attributes (`value_is_hidden: true`) as write-only inputs without exposing current values.
+  - Displays attributes where the resolved policy grants `allow_view_values` or `allow_set_values`, showing current value (masked for Looker hidden or write-only attributes), inheritance `Source`, active rule, and set/clear actions.
+  - Automatically hides the User Attributes tab when no configured tier permits viewing or setting any attribute values.
 - **Rules & Safeguards**
-  - **Hard-blocked attributes** (always hidden and non-editable):
-    - Looker system attributes (`is_system: true`).
-    - Nano-Admin internal attributes (`nano_admin_challenge`, `nano_admin_admin_extension_nano_admin_challenge`, `nano_admin_is_workflow_scope_group`, `nano_admin_group_owners`).
-    - Any `user_id_limitation.attribute_name` or `ownership_attribute_name` configured on any workflow in `index.md`.
-  - **Precedence**:
-    - `blocked_attributes` always overrides `allowed_attributes` (including `"*"`).
+  - **Deterministic 4-stage policy chain**: For each non-hard-blocked Looker attribute, Nano-Admin applies the first matching stage:
+    1. **Matched `attributes[]`** (highest precedence: matching `in_scope: [<prefix>]` first, then omitted `in_scope` when the attribute name matches an active prefix, then `in_scope: "all"`) — can explicitly allow with rules (including Looker system attributes such as `locale`) or explicitly deny (`allow_view_values: false, allow_set_values: false`) to hide a specific attribute.
+    2. **Implicit `default_system`**: Any Looker system attribute (`is_system: true`) not matched in `attributes[]` resolves to all-`false` (hidden & non-editable) and never falls through to `default_in_scope` or `default_global`.
+    3. **`default_in_scope`**: Applied when `use_scope_prefix: true`, `default_in_scope` is explicitly configured, and the attribute name starts with an active Scope Group prefix. If `default_in_scope` is omitted, evaluation falls through to `default_global`.
+    4. **`default_global`**: Fallback policy (defaults to all-`false` when omitted).
+  - **Existence hiding & fail-closed prefix scoping**:
+    - Any attribute whose resolved policy has `allow_view_values: false` and `allow_set_values: false` is completely omitted from view responses and rejected on mutations.
+    - When `use_scope_prefix: true`, if `scope_prefix_attribute` is empty, missing from Looker, or has no non-empty non-wildcard (`*`) value on the admin's active Scope Groups, zero attributes match `default_in_scope` and all unmatched attributes fall through to `default_global`.
+  - **Hard-blocked attributes** (always hidden and non-editable regardless of configuration):
+    - Nano-Admin internal/control attributes (`nano_admin_challenge`, `nano_admin_admin_extension_nano_admin_challenge`, `nano_admin_is_workflow_scope_group`, `nano_admin_group_owners`, `nano_admin_object_scope_prefix`).
+    - Any `user_id_limitation.attribute_name`, `ownership_attribute_name`, or `user_attributes.scope_prefix_attribute` configured on any workflow in `index.md`.
   - **Value validation rules**:
     - `"any"`: Accepts any value.
-    - `"allowed_values"`: Value must match one of the configured `values: [...]`.
+    - `"allowed_values"`: Value must match one of the configured `allowed_values: [...]`.
     - `"must_match_admin"`: Value must match the invoking admin's own value for that attribute.
     - `"must_match_scope_group"`: Value must match a group value configured on at least one of the admin's active Scope Groups.
-  - **Override deletion**:
-    - Requires **both** `user_attributes.allow_delete: true` and rule-level `allow_delete: true` (for rule objects; string entries and `"*"` allow deletion when `user_attributes.allow_delete: true`).
 
 ---
 
@@ -261,23 +272,66 @@ workflows:
         allow_edit: true
         allowed_role_ids: []
       user_attributes:
-        allow_view: true
-        allow_edit: true
-        allow_delete: false
-        blocked_attributes:
-          - "internal_cost_center"
-        allowed_attributes:
-          - name: "department"
-            rule: "must_match_scope_group"
-          - name: "region"
-            rule: "must_match_admin"
-          - name: "data_tier"
-            rule: "allowed_values"
-            values: ["standard", "restricted"]
+        use_scope_prefix: true
+        scope_prefix_attribute: "nano_admin_object_scope_prefix"
+        default_global:
+          allow_view_values: false
+          allow_set_values: false
+          allow_clear_values: false
+        default_in_scope:
+          allow_view_values: true
+          allow_set_values: true
+          allow_clear_values: true
+          value_rule: "any"
+        attributes:
+          # Explicitly hide an attribute (for example, even if scope prefix matches)
+          - name: "tenant_a_internal_cost_center"
+            allow_view_values: false
+            allow_set_values: false
+          # Union a legacy non-prefixed attribute into scope only for tenant_a_ admins
+          - name: "legacy_cost_center"
+            in_scope: ["tenant_a_"]
+            allow_view_values: true
+            allow_set_values: true
+            value_rule: "any"
+          # Union a shared/global attribute into scope for all authorized admins
+          - name: "locale"
+            in_scope: "all"
+            allow_view_values: true
+            allow_set_values: true
+            value_rule: "allowed_values"
+            allowed_values: ["en_US", "fr_FR", "de_DE"]
       folder_access:
         allow_view: true
         allow_edit: true
       telemetry:
         allow_view_metrics: true
         allow_manage_schedules: true
+```
+
+### Alternative `user_attributes` Configuration: Shared Non-Prefixed Attributes (`use_scope_prefix: false`)
+
+When managing shared, non-prefixed attributes across an instance (where value-level rules like `must_match_scope_group` or `must_match_admin` enforce tenant boundaries instead of attribute-name prefixes), leave `use_scope_prefix` at its `false` default:
+
+```yaml
+      user_attributes:
+        use_scope_prefix: false
+        default_global:
+          allow_view_values: false
+          allow_set_values: false
+        attributes:
+          - name: "department"
+            allow_view_values: true
+            allow_set_values: true
+            value_rule: "must_match_scope_group"
+          - name: "region"
+            allow_view_values: true
+            allow_set_values: true
+            value_rule: "must_match_admin"
+          - name: "data_tier"
+            allow_view_values: true
+            allow_set_values: true
+            allow_clear_values: true
+            value_rule: "allowed_values"
+            allowed_values: ["standard", "restricted"]
 ```

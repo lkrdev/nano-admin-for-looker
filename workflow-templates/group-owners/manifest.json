@@ -1,7 +1,7 @@
 {
   "name": "Group Owners Workflow Template",
   "description": "Delegated group membership, subgroup, and ownership management for designated Looker Group Owners.",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "mount_type": "page",
   "parameters": {
     "ownership_attribute_name": {

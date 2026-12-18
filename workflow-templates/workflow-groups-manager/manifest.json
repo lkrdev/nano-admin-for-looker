@@ -1,7 +1,7 @@
 {
   "name": "Workflow Groups Manager",
   "description": "Audits, provisions, and manages Scope Groups and Workflow Access Groups in Looker.",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "mount_type": "page",
   "parameters": {
     "default_attribute_name": {

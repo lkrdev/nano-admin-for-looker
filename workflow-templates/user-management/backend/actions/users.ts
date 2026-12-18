@@ -41,7 +41,7 @@ export async function listUsersAction(
   }
 
   let creationAttributes: any[] = [];
-  if (params.profile.allow_create && params.user_attributes.allow_edit) {
+  if (params.profile.allow_create && params.user_attributes.has_any_set) {
     try {
       const evaluated = await buildEvaluatedUserAttributes(context, params, scope, context.userId);
       creationAttributes = evaluated.filter((a) => a.editable);

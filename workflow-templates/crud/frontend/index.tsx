@@ -9,6 +9,7 @@ export interface WorkflowComponentProps {
       name: string;
       fields?: string[];
       values?: Record<string, any>;
+      limit?: number;
     }>;
   };
   coreSDK: any;
@@ -29,9 +30,15 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
   const [loading, setLoading] = useState<boolean>(false);
   const [actionLoading, setActionLoading] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [submittedSearch, setSubmittedSearch] = useState<string>('');
+  const [hasSearched, setHasSearched] = useState<boolean>(false);
+  const [dataSourceMode, setDataSourceMode] = useState<'list' | 'search' | 'idle'>('idle');
+  const [searchOffset, setSearchOffset] = useState<number>(0);
+  const [searchHasMore, setSearchHasMore] = useState<boolean>(false);
+  const [lookupIdInput, setLookupIdInput] = useState<string>('');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(10);
-  
+
   const [editingRow, setEditingRow] = useState<any | null>(null);
   const [viewingRow, setViewingRow] = useState<any | null>(null);
   const [isCreateOpen, setIsCreateOpen] = useState<boolean>(false);
@@ -39,28 +46,38 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
 
   const operations = parameters.supported_operations || [];
   const canList = operations.some(op => op.name === 'list');
+  const canSearch = operations.some(op => op.name === 'search');
   const canUpdate = operations.some(op => op.name === 'update');
   const canCreate = operations.some(op => op.name === 'create');
   const canRead = operations.some(op => op.name === 'read');
 
   const listOp = operations.find(op => op.name === 'list');
+  const searchOp = operations.find(op => op.name === 'search');
   const updateOp = operations.find(op => op.name === 'update');
   const createOp = operations.find(op => op.name === 'create');
+  const searchLimit = Math.min(
+    100,
+    Math.max(1, Number(searchOp?.limit) > 0 ? Math.floor(Number(searchOp?.limit)) : 25)
+  );
+  const activeOpFields =
+    dataSourceMode === 'search'
+      ? searchOp?.fields || listOp?.fields
+      : listOp?.fields || searchOp?.fields;
 
   // Derive Table Columns Dynamically
   const columns = React.useMemo(() => {
-    if (listOp?.fields && listOp.fields.length > 0 && !listOp.fields.includes('*')) {
-      return listOp.fields;
+    if (activeOpFields && activeOpFields.length > 0 && !activeOpFields.includes('*')) {
+      return activeOpFields;
     }
     if (items.length > 0) {
       return Object.keys(items[0]).filter(k => k !== 'can' && typeof items[0][k] !== 'function');
     }
     return ['id', 'name'];
-  }, [listOp, items]);
+  }, [activeOpFields, items]);
 
-  // Local Filtering & Pagination Calculations
+  // Client-side filtering only applies when operating in list-only mode
   const filteredItems = React.useMemo(() => {
-    if (!searchQuery.trim()) return items;
+    if (canSearch || !searchQuery.trim()) return items;
     const query = searchQuery.toLowerCase();
     return items.filter(item => {
       return Object.values(item).some(val => {
@@ -69,16 +86,20 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
         return String(val).toLowerCase().includes(query);
       });
     });
-  }, [items, searchQuery]);
+  }, [items, searchQuery, canSearch]);
 
   const totalPages = Math.max(1, Math.ceil(filteredItems.length / pageSize));
   const startIndex = (currentPage - 1) * pageSize;
-  const paginatedItems = filteredItems.slice(startIndex, startIndex + pageSize);
+  const displayedItems =
+    dataSourceMode === 'search'
+      ? items
+      : filteredItems.slice(startIndex, startIndex + pageSize);
+  const isSearchStartState = !canList && canSearch && !hasSearched && !loading;
+  const isNoBrowseMode = !canList && !canSearch;
 
-  // 2. Effects
   useEffect(handleAutoFetch, [workflowId]);
 
-  // 3. Returned Component JSX
+  // 2. Returned Component JSX
   return (
     <div className="crud-container">
       {/* Header Toolbar */}
@@ -86,51 +107,179 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
         <div>
           <h3 style={{ margin: '0 0 4px 0', fontSize: '18px', fontWeight: '600' }}>{label}</h3>
           <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>
-            Total: {items.length} records
+            {dataSourceMode === 'search'
+              ? `Showing ${items.length} search result${items.length === 1 ? '' : 's'}${submittedSearch ? ` for "${submittedSearch}"` : ''}`
+              : isSearchStartState
+                ? `Search ${parameters.target_object} to view records`
+                : isNoBrowseMode
+                  ? `Manage ${parameters.target_object}`
+                  : `Total: ${items.length} records`}
           </span>
         </div>
 
-        <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-          {/* Search Box */}
-          <div className="crud-search-box">
-            <span>🔍</span>
-            <input
-              type="text"
-              placeholder="Search records..."
-              value={searchQuery}
-              onChange={handleSearchChange}
-            />
-            {searchQuery && (
-              <button className="icon-btn" onClick={handleClearSearch} style={{ padding: '0 4px', fontSize: '12px' }}>
-                ✕
+        <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
+          {/* Server-side Search Form (when search is enabled) */}
+          {canSearch && (
+            <form
+              onSubmit={handleSearchSubmit}
+              style={{ display: 'flex', gap: '6px', alignItems: 'center' }}
+            >
+              <div className="crud-search-box">
+                <span>🔍</span>
+                <input
+                  type="text"
+                  placeholder={`Search ${parameters.target_object}...`}
+                  value={searchQuery}
+                  onChange={handleSearchChange}
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={handleClearSearch}
+                    style={{ padding: '0 4px', fontSize: '12px' }}
+                  >
+                    ✕
+                  </button>
+                )}
+              </div>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={loading}
+                style={{ padding: '6px 12px', fontSize: '13px' }}
+              >
+                {loading && dataSourceMode === 'search' ? 'Searching...' : 'Search'}
               </button>
-            )}
-          </div>
+            </form>
+          )}
+
+          {/* Client-side Filter Box (when list-only, without server-side search) */}
+          {canList && !canSearch && (
+            <div className="crud-search-box">
+              <span>🔍</span>
+              <input
+                type="text"
+                placeholder="Filter loaded records..."
+                value={searchQuery}
+                onChange={handleSearchChange}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={handleClearSearch}
+                  style={{ padding: '0 4px', fontSize: '12px' }}
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          )}
 
           {canList && (
-            <button className="btn btn-secondary" onClick={handleRefresh} disabled={loading} style={{ padding: '6px 12px', fontSize: '13px' }}>
-              {loading ? 'Refreshing...' : '🔄 Refresh'}
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleRefresh}
+              disabled={loading}
+              style={{ padding: '6px 12px', fontSize: '13px' }}
+            >
+              {loading && dataSourceMode !== 'search'
+                ? 'Refreshing...'
+                : dataSourceMode === 'search'
+                  ? 'Load All'
+                  : '🔄 Refresh'}
             </button>
           )}
 
           {canCreate && (
-            <button className="btn btn-primary" onClick={handleOpenCreate} style={{ padding: '6px 14px', fontSize: '13px' }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleOpenCreate}
+              style={{ padding: '6px 14px', fontSize: '13px' }}
+            >
               + Create New
             </button>
           )}
         </div>
       </div>
 
-      {/* Main Data Table */}
+      {/* Main Data Area */}
       <div className="crud-table-wrapper">
         {loading ? (
           <div style={{ padding: '40px', textAlign: 'center', color: 'var(--text-muted)' }}>
             <div className="spinner" style={{ margin: '0 auto 12px auto' }}></div>
-            <p>Loading data...</p>
+            <p>{dataSourceMode === 'search' ? 'Searching records...' : 'Loading data...'}</p>
           </div>
-        ) : paginatedItems.length === 0 ? (
+        ) : isSearchStartState ? (
+          <div style={{ padding: '48px 24px', textAlign: 'center', color: 'var(--text-muted)' }}>
+            <p style={{ margin: '0 0 8px 0', fontSize: '15px', fontWeight: 600, color: '#1e293b' }}>
+              Search {parameters.target_object}
+            </p>
+            <p style={{ margin: '0 0 18px 0', fontSize: '13px' }}>
+              Enter a name, title, or ID above and press Enter (or click Search) to find records.
+            </p>
+            <form
+              onSubmit={handleSearchSubmit}
+              style={{ display: 'inline-flex', gap: '8px', alignItems: 'center', maxWidth: '460px', width: '100%' }}
+            >
+              <input
+                type="text"
+                placeholder={`Search ${parameters.target_object} by name, title, or ID...`}
+                value={searchQuery}
+                onChange={handleSearchChange}
+                style={{
+                  flex: 1,
+                  padding: '8px 12px',
+                  borderRadius: '6px',
+                  border: '1px solid #cbd5e1',
+                  fontSize: '13px'
+                }}
+              />
+              <button type="submit" className="btn btn-primary" style={{ padding: '8px 16px', fontSize: '13px' }}>
+                Search
+              </button>
+            </form>
+          </div>
+        ) : isNoBrowseMode ? (
+          <div style={{ padding: '40px 24px', textAlign: 'center', color: 'var(--text-muted)' }}>
+            {canRead ? (
+              <form
+                onSubmit={handleLookupById}
+                style={{ display: 'inline-flex', gap: '8px', alignItems: 'center' }}
+              >
+                <input
+                  type="text"
+                  placeholder={`Enter ${parameters.target_object} ID...`}
+                  value={lookupIdInput}
+                  onChange={e => setLookupIdInput(e.target.value)}
+                  style={{
+                    padding: '8px 12px',
+                    borderRadius: '6px',
+                    border: '1px solid #cbd5e1',
+                    fontSize: '13px',
+                    minWidth: '220px'
+                  }}
+                />
+                <button type="submit" className="btn btn-primary" style={{ padding: '8px 14px', fontSize: '13px' }}>
+                  Lookup Record
+                </button>
+              </form>
+            ) : (
+              <p style={{ margin: 0 }}>
+                Use the actions above to manage {parameters.target_object}.
+              </p>
+            )}
+          </div>
+        ) : displayedItems.length === 0 ? (
           <div style={{ padding: '40px', textAlign: 'center', color: 'var(--text-muted)' }}>
-            <p style={{ margin: 0 }}>No matching records found.</p>
+            <p style={{ margin: 0 }}>
+              {dataSourceMode === 'search'
+                ? `No matching ${parameters.target_object} found${submittedSearch ? ` for "${submittedSearch}"` : ''}.`
+                : 'No matching records found.'}
+            </p>
           </div>
         ) : (
           <table className="crud-table">
@@ -143,7 +292,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
               </tr>
             </thead>
             <tbody>
-              {paginatedItems.map((row, idx) => (
+              {displayedItems.map((row, idx) => (
                 <tr key={row.id || `row-${idx}`}>
                   {columns.map(col => (
                     <td key={col}>{renderCellValue(row[col])}</td>
@@ -152,6 +301,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
                     <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                       {canRead && (
                         <button
+                          type="button"
                           className="icon-btn"
                           title="View Details"
                           onClick={() => handleOpenView(row)}
@@ -161,6 +311,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
                       )}
                       {canUpdate && (
                         <button
+                          type="button"
                           className="icon-btn"
                           title="Edit Item"
                           onClick={() => handleOpenEdit(row)}
@@ -177,12 +328,43 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
         )}
       </div>
 
-      {/* Pagination Bar */}
-      {filteredItems.length > 0 && (
+      {/* Pagination Bar: Server-side Search Mode */}
+      {dataSourceMode === 'search' && hasSearched && (items.length > 0 || searchOffset > 0) && (
+        <div className="crud-pagination">
+          <div>
+            Showing {items.length === 0 ? 0 : searchOffset + 1} to {searchOffset + items.length}
+            {searchHasMore ? ' (more available)' : ''}
+          </div>
+          <div className="pagination-controls">
+            <button
+              type="button"
+              className="pagination-btn"
+              onClick={handlePrevSearchPage}
+              disabled={loading || searchOffset === 0}
+            >
+              Previous
+            </button>
+            <span style={{ fontSize: '12px', padding: '0 4px' }}>
+              Page {Math.floor(searchOffset / searchLimit) + 1}
+            </span>
+            <button
+              type="button"
+              className="pagination-btn"
+              onClick={handleNextSearchPage}
+              disabled={loading || !searchHasMore}
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Pagination Bar: Client-side List Mode */}
+      {dataSourceMode === 'list' && filteredItems.length > 0 && (
         <div className="crud-pagination">
           <div>
             Showing {startIndex + 1} to {Math.min(startIndex + pageSize, filteredItems.length)} of {filteredItems.length} entries
-            {searchQuery && ` (filtered from ${items.length} total)`}
+            {!canSearch && searchQuery && ` (filtered from ${items.length} total)`}
           </div>
 
           <div className="pagination-controls">
@@ -199,6 +381,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
             </select>
 
             <button
+              type="button"
               className="pagination-btn"
               onClick={handlePrevPage}
               disabled={currentPage === 1}
@@ -209,6 +392,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
               Page {currentPage} of {totalPages}
             </span>
             <button
+              type="button"
               className="pagination-btn"
               onClick={handleNextPage}
               disabled={currentPage === totalPages}
@@ -225,7 +409,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
           <div className="modal-dialog" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
               <h3>Edit Item (ID: {editingRow.id})</h3>
-              <button className="icon-btn" onClick={handleCloseModals}>✕</button>
+              <button type="button" className="icon-btn" onClick={handleCloseModals}>✕</button>
             </div>
             <div className="modal-body">
               {getEditableFields(editingRow).map(field => (
@@ -251,10 +435,10 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
               ))}
             </div>
             <div className="modal-footer">
-              <button className="btn btn-secondary" onClick={handleCloseModals} disabled={actionLoading}>
+              <button type="button" className="btn btn-secondary" onClick={handleCloseModals} disabled={actionLoading}>
                 Cancel
               </button>
-              <button className="btn btn-primary" onClick={handleSaveUpdate} disabled={actionLoading}>
+              <button type="button" className="btn btn-primary" onClick={handleSaveUpdate} disabled={actionLoading}>
                 {actionLoading ? 'Saving...' : 'Save Changes'}
               </button>
             </div>
@@ -268,7 +452,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
           <div className="modal-dialog" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
               <h3>Create New Record</h3>
-              <button className="icon-btn" onClick={handleCloseModals}>✕</button>
+              <button type="button" className="icon-btn" onClick={handleCloseModals}>✕</button>
             </div>
             <div className="modal-body">
               {getCreateFields().map(field => (
@@ -295,10 +479,10 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
               ))}
             </div>
             <div className="modal-footer">
-              <button className="btn btn-secondary" onClick={handleCloseModals} disabled={actionLoading}>
+              <button type="button" className="btn btn-secondary" onClick={handleCloseModals} disabled={actionLoading}>
                 Cancel
               </button>
-              <button className="btn btn-primary" onClick={handleSaveCreate} disabled={actionLoading}>
+              <button type="button" className="btn btn-primary" onClick={handleSaveCreate} disabled={actionLoading}>
                 {actionLoading ? 'Creating...' : 'Create Item'}
               </button>
             </div>
@@ -312,7 +496,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
           <div className="modal-dialog" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
               <h3>Record Details (ID: {viewingRow.id})</h3>
-              <button className="icon-btn" onClick={handleCloseModals}>✕</button>
+              <button type="button" className="icon-btn" onClick={handleCloseModals}>✕</button>
             </div>
             <div className="modal-body">
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -327,7 +511,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
               </div>
             </div>
             <div className="modal-footer">
-              <button className="btn btn-secondary" onClick={handleCloseModals}>Close</button>
+              <button type="button" className="btn btn-secondary" onClick={handleCloseModals}>Close</button>
             </div>
           </div>
         </div>
@@ -335,25 +519,71 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
     </div>
   );
 
-  // 4. Hoisted Function Definitions
+  // 3. Hoisted Function Definitions
   function handleAutoFetch() {
+    setItems([]);
+    setSearchQuery('');
+    setSubmittedSearch('');
+    setHasSearched(false);
+    setSearchOffset(0);
+    setSearchHasMore(false);
+    setCurrentPage(1);
     if (canList) {
       fetchListData();
+    } else {
+      setDataSourceMode('idle');
     }
   }
 
   function handleSearchChange(e: React.ChangeEvent<HTMLInputElement>) {
     setSearchQuery(e.target.value);
-    setCurrentPage(1);
+    if (!canSearch) {
+      setCurrentPage(1);
+    }
+  }
+
+  function handleSearchSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canSearch) return;
+    fetchSearchData(searchQuery, 0);
   }
 
   function handleClearSearch() {
     setSearchQuery('');
     setCurrentPage(1);
+    if (canSearch) {
+      setSubmittedSearch('');
+      setSearchOffset(0);
+      setSearchHasMore(false);
+      if (canList) {
+        fetchListData();
+      } else {
+        setHasSearched(false);
+        setItems([]);
+        setDataSourceMode('idle');
+      }
+    }
   }
 
   function handleRefresh() {
-    fetchListData();
+    if (canList) {
+      setSearchQuery('');
+      setSubmittedSearch('');
+      setHasSearched(false);
+      fetchListData();
+    } else if (canSearch && hasSearched) {
+      fetchSearchData(submittedSearch, searchOffset);
+    }
+  }
+
+  function handlePrevSearchPage() {
+    const nextOffset = Math.max(0, searchOffset - searchLimit);
+    fetchSearchData(submittedSearch, nextOffset);
+  }
+
+  function handleNextSearchPage() {
+    if (!searchHasMore) return;
+    fetchSearchData(submittedSearch, searchOffset + searchLimit);
   }
 
   function handlePageSizeChange(e: React.ChangeEvent<HTMLSelectElement>) {
@@ -406,19 +636,79 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
     }));
   }
 
+  async function handleLookupById(e: React.FormEvent) {
+    e.preventDefault();
+    const id = lookupIdInput.trim();
+    if (!id || !canRead) return;
+    setLoading(true);
+    addLog(`Reading ${parameters.target_object} ID "${id}"...`);
+    try {
+      const item = await callBackend('read', { id });
+      if (item) {
+        setViewingRow(item);
+        addLog(`Loaded record "${id}".`);
+      }
+    } catch (err: any) {
+      console.error(err);
+      addLog(`Failed to read record "${id}": ${err.message || String(err)}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function fetchListData() {
     setLoading(true);
+    setDataSourceMode('list');
     addLog(`Fetching list for "${parameters.target_object}"...`);
     try {
       const res = await callBackend('list');
       const dataList = Array.isArray(res) ? res : (res?.data || []);
       setItems(dataList);
+      setCurrentPage(1);
       addLog(`Loaded ${dataList.length} items.`);
     } catch (err: any) {
       console.error(err);
       addLog(`Failed to fetch items: ${err.message || String(err)}`);
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function fetchSearchData(query: string, offset: number) {
+    const trimmed = query.trim();
+    setLoading(true);
+    setDataSourceMode('search');
+    setSubmittedSearch(trimmed);
+    setHasSearched(true);
+    addLog(
+      trimmed
+        ? `Searching "${parameters.target_object}" for "${trimmed}"...`
+        : `Searching "${parameters.target_object}" (limit ${searchLimit})...`
+    );
+    try {
+      const res = await callBackend('search', {
+        query: trimmed,
+        limit: searchLimit,
+        offset
+      });
+      const dataList = Array.isArray(res) ? res : (res?.items || []);
+      setItems(dataList);
+      setSearchOffset(typeof res?.offset === 'number' ? res.offset : offset);
+      setSearchHasMore(Boolean(res?.has_more));
+      addLog(`Found ${dataList.length} matching item(s).`);
+    } catch (err: any) {
+      console.error(err);
+      addLog(`Search failed: ${err.message || String(err)}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function refreshActiveView() {
+    if (dataSourceMode === 'search' && canSearch) {
+      fetchSearchData(submittedSearch, searchOffset);
+    } else if (canList) {
+      fetchListData();
     }
   }
 
@@ -433,7 +723,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
       });
       addLog(`Update completed for ${editingRow.id}.`);
       handleCloseModals();
-      fetchListData();
+      refreshActiveView();
     } catch (err: any) {
       console.error(err);
       addLog(`Update failed for ${editingRow.id}: ${err.message || String(err)}`);
@@ -451,7 +741,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
       });
       addLog(`Create completed.`);
       handleCloseModals();
-      fetchListData();
+      refreshActiveView();
     } catch (err: any) {
       console.error(err);
       addLog(`Create failed: ${err.message || String(err)}`);

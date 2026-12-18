@@ -1,7 +1,7 @@
 {
   "name": "User Management Workflow Template",
   "description": "Comprehensive delegated user administration covering user profile lifecycle, group memberships, role assignments, user attributes, folder access, credentials/sessions, and user-scoped telemetry & schedules.",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "mount_type": "page",
   "parameters": {
     "user_id_limitation": {
@@ -111,29 +111,29 @@
     },
     "user_attributes": {
       "type": "object",
-      "description": "Controls for viewing and setting user-level attribute overrides with allowed/blocked lists and value rules",
+      "description": "Controls for viewing, setting, and clearing user-level attribute values using 3-tier policy resolution (attributes[] -> default_in_scope -> default_global)",
       "properties": {
-        "allow_view": {
-          "type": "boolean",
-          "default": true
-        },
-        "allow_edit": {
-          "type": "boolean",
-          "default": false
-        },
-        "allow_delete": {
+        "use_scope_prefix": {
           "type": "boolean",
           "default": false,
-          "description": "Allow deleting/clearing user-level attribute overrides (rule-object entries also require allow_delete: true)"
+          "description": "When true, matches Looker user attribute names against prefixes set on the admin's active Scope Group(s) via scope_prefix_attribute to apply default_in_scope (fails closed to default_global if missing or empty)."
         },
-        "blocked_attributes": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+        "scope_prefix_attribute": {
+          "type": "string",
+          "default": "nano_admin_object_scope_prefix",
+          "description": "Looker user attribute name set on Scope Groups containing the allowed attribute name prefix (used when use_scope_prefix is true)."
         },
-        "allowed_attributes": {
+        "default_global": {
+          "type": "object",
+          "description": "Fallback policy for attributes that do not match attributes[] or default_in_scope (all permissions default to false, hiding unmatched attributes)."
+        },
+        "default_in_scope": {
+          "type": "object",
+          "description": "Policy applied to attributes matching an active Scope Group prefix when use_scope_prefix is true (all permissions default to false)."
+        },
+        "attributes": {
           "type": "array",
+          "description": "Exact-name per-attribute policy overrides (highest precedence; can explicitly allow with value_rule/allowed_values or explicitly deny by setting allow_view_values and allow_set_values to false; when use_scope_prefix is true, supports in_scope: [<scope_prefix>, ...] | 'all', defaulting to prefix intersection when omitted).",
           "items": {
             "type": "object"
           }
