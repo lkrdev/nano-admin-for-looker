@@ -1,4 +1,7 @@
-import { getWorkflows } from '../../../../auth_utils';
+import {
+  collectProtectedAttributeNames,
+  isChallengeAttributeName
+} from '../../../../auth_utils';
 import {
   AttributeValueRuleType,
   NormalizedUserManagementParameters,
@@ -8,14 +11,6 @@ import {
   WorkflowContext
 } from '../types';
 import { assertTargetUserInScope } from '../scope';
-
-const HARD_BLOCKED_ATTRIBUTE_NAMES = new Set<string>([
-  'nano_admin_challenge',
-  'nano_admin_admin_extension_nano_admin_challenge',
-  'nano_admin_is_workflow_scope_group',
-  'nano_admin_group_owners',
-  'nano_admin_object_scope_prefix'
-]);
 
 const IMPLICIT_DENY_POLICY: UserAttributePolicy = {
   allow_view_values: false,
@@ -318,7 +313,7 @@ async function buildEvaluatedUserAttributesWithMeta(
     const isSystem = Boolean(attr.is_system);
 
     // Always exclude hard-blocked Nano-Admin internal/control attributes
-    if (hardBlockedNames.has(attrNameLower)) {
+    if (isChallengeAttributeName(attrNameLower) || hardBlockedNames.has(attrNameLower)) {
       continue;
     }
 
@@ -548,34 +543,12 @@ async function collectHardBlockedAttributeNames(
   params: NormalizedUserManagementParameters,
   instanceHost?: string
 ): Promise<Set<string>> {
-  const blocked = new Set<string>();
-  HARD_BLOCKED_ATTRIBUTE_NAMES.forEach((n) => blocked.add(n.toLowerCase()));
-  if (params.user_id_limitation.attribute_name) {
-    blocked.add(params.user_id_limitation.attribute_name.toLowerCase());
-  }
-  if (params.user_attributes.scope_prefix_attribute) {
-    blocked.add(params.user_attributes.scope_prefix_attribute.toLowerCase());
-  }
-
-  try {
-    const workflowsData = await getWorkflows(sdk, instanceHost);
-    for (const wf of workflowsData?.workflows || []) {
-      const wfAttr = wf.parameters?.user_id_limitation?.attribute_name;
-      if (wfAttr && typeof wfAttr === 'string') {
-        blocked.add(wfAttr.trim().toLowerCase());
-      }
-      const ownerAttr = wf.parameters?.ownership_attribute_name;
-      if (ownerAttr && typeof ownerAttr === 'string') {
-        blocked.add(ownerAttr.trim().toLowerCase());
-      }
-      const prefixAttr = wf.parameters?.user_attributes?.scope_prefix_attribute;
-      if (prefixAttr && typeof prefixAttr === 'string') {
-        blocked.add(prefixAttr.trim().toLowerCase());
-      }
-    }
-  } catch (err) {
-    // Ignore workflow fetch error during attribute blocklist resolution
-  }
-
-  return blocked;
+  const protectedSets = await collectProtectedAttributeNames(sdk, {
+    instanceHost,
+    extraProtectedNames: [
+      params.user_id_limitation.attribute_name,
+      params.user_attributes.scope_prefix_attribute
+    ]
+  });
+  return protectedSets.allProtectedAttributes;
 }

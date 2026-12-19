@@ -43,6 +43,9 @@ export const WorkflowGroupsManager: React.FC<WorkflowComponentProps> = ({
 
   // Drilldown Modal state
   const [drillModalCategory, setDrillModalCategory] = useState<'0' | '1' | '2+' | null>(null);
+  const allowMutations = Boolean(
+    auditData?.allow_mutations !== undefined ? auditData.allow_mutations : parameters?.allow_mutations
+  );
   const [drillSearchTerm, setDrillSearchTerm] = useState<string>('');
 
   // Provisioning Form state
@@ -223,12 +226,14 @@ export const WorkflowGroupsManager: React.FC<WorkflowComponentProps> = ({
         >
           Workflow Access
         </button>
-        <button
-          onClick={handleTabProvisioning}
-          style={getTabStyle(activeTab === 'provisioning')}
-        >
-          Provisioning
-        </button>
+        {allowMutations && (
+          <button
+            onClick={handleTabProvisioning}
+            style={getTabStyle(activeTab === 'provisioning')}
+          >
+            Provisioning
+          </button>
+        )}
       </div>
 
       {/* Tab 1: Landing / Setup Health */}
@@ -1100,6 +1105,7 @@ export const WorkflowGroupsManager: React.FC<WorkflowComponentProps> = ({
         <GroupInspectionModal
           groupId={inspectedGroupId}
           hostOrigin={hostOrigin}
+          allowMutations={allowMutations}
           onClose={handleCloseInspectGroup}
           onGroupUpdated={handleRefreshCurrentAudit}
           onInspectGroup={handleInspectGroup}

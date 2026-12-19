@@ -288,7 +288,7 @@ export async function getScopeGroupUserIds(
  *
  * Fails closed (throws) if role or user lookups are unavailable or fail.
  */
-async function resolveAdminRoleAndGroupIds(
+export async function resolveAdminRoleAndGroupIds(
   sdk: any
 ): Promise<{ adminRoleIds: Set<string>; adminGroupIds: Set<string> }> {
   if (typeof sdk?.all_roles !== 'function') {
@@ -643,6 +643,117 @@ export function isRoleAdmin(role: any): boolean {
 }
 
 
+
+export async function isUserLookerAdmin(sdk: any, userId: string): Promise<boolean> {
+  const cleanUserId = String(userId || '').trim();
+  if (!cleanUserId || typeof sdk?.user !== 'function') {
+    return false;
+  }
+  const [{ adminRoleIds, adminGroupIds }, userObj] = await Promise.all([
+    resolveAdminRoleAndGroupIds(sdk),
+    sdk.ok(sdk.user(cleanUserId, 'id,role_ids,group_ids'))
+  ]);
+  if (!userObj) return false;
+  const userRoleIds: string[] = Array.isArray(userObj.role_ids)
+    ? userObj.role_ids.map((r: any) => String(r))
+    : [];
+  const userGroupIds: string[] = Array.isArray(userObj.group_ids)
+    ? userObj.group_ids.map((g: any) => String(g))
+    : [];
+  return (
+    userRoleIds.some((rid) => adminRoleIds.has(rid)) ||
+    userGroupIds.some((gid) => adminGroupIds.has(gid))
+  );
+}
+
+export const CORE_PROTECTED_ATTRIBUTE_NAMES = {
+  challenge: [
+    'nano_admin_challenge',
+    'nano_admin_admin_extension_nano_admin_challenge'
+  ],
+  scope: ['nano_admin_is_workflow_scope_group'],
+  ownership: ['nano_admin_group_owners'],
+  scopePrefix: ['nano_admin_object_scope_prefix']
+} as const;
+
+export function isChallengeAttributeName(attrName: string): boolean {
+  const lower = String(attrName || '').trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    (CORE_PROTECTED_ATTRIBUTE_NAMES.challenge as readonly string[]).includes(lower) ||
+    lower.endsWith('_nano_admin_challenge')
+  );
+}
+
+export interface ProtectedAttributeSets {
+  challengeAttributes: Set<string>;
+  scopeAttributes: Set<string>;
+  ownershipAttributes: Set<string>;
+  scopePrefixAttributes: Set<string>;
+  allProtectedAttributes: Set<string>;
+}
+
+/**
+ * Collects all Nano-Admin internal/control user attribute names (lowercased), combining
+ * built-in control attributes with workflow-configured scope, ownership, and scope-prefix
+ * attribute names discovered from `index.md`.
+ */
+export async function collectProtectedAttributeNames(
+  sdk: any,
+  options: { instanceHost?: string; extraProtectedNames?: string[] } = {}
+): Promise<ProtectedAttributeSets> {
+  const challengeAttributes = new Set<string>(CORE_PROTECTED_ATTRIBUTE_NAMES.challenge);
+  const scopeAttributes = new Set<string>(CORE_PROTECTED_ATTRIBUTE_NAMES.scope);
+  const ownershipAttributes = new Set<string>(CORE_PROTECTED_ATTRIBUTE_NAMES.ownership);
+  const scopePrefixAttributes = new Set<string>(CORE_PROTECTED_ATTRIBUTE_NAMES.scopePrefix);
+  const allProtectedAttributes = new Set<string>([
+    ...challengeAttributes,
+    ...scopeAttributes,
+    ...ownershipAttributes,
+    ...scopePrefixAttributes
+  ]);
+
+  for (const extra of options.extraProtectedNames || []) {
+    const clean = String(extra || '').trim().toLowerCase();
+    if (clean) {
+      allProtectedAttributes.add(clean);
+    }
+  }
+
+  try {
+    const workflowsData = await getWorkflows(sdk, options.instanceHost);
+    for (const wf of workflowsData?.workflows || []) {
+      const wfAttr = wf.parameters?.user_id_limitation?.attribute_name;
+      if (wfAttr && typeof wfAttr === 'string' && wfAttr.trim()) {
+        const lower = wfAttr.trim().toLowerCase();
+        scopeAttributes.add(lower);
+        allProtectedAttributes.add(lower);
+      }
+      const ownerAttr = wf.parameters?.ownership_attribute_name;
+      if (ownerAttr && typeof ownerAttr === 'string' && ownerAttr.trim()) {
+        const lower = ownerAttr.trim().toLowerCase();
+        ownershipAttributes.add(lower);
+        allProtectedAttributes.add(lower);
+      }
+      const prefixAttr = wf.parameters?.user_attributes?.scope_prefix_attribute;
+      if (prefixAttr && typeof prefixAttr === 'string' && prefixAttr.trim()) {
+        const lower = prefixAttr.trim().toLowerCase();
+        scopePrefixAttributes.add(lower);
+        allProtectedAttributes.add(lower);
+      }
+    }
+  } catch (err) {
+    // Ignore workflow fetch error during protected attribute discovery
+  }
+
+  return {
+    challengeAttributes,
+    scopeAttributes,
+    ownershipAttributes,
+    scopePrefixAttributes,
+    allProtectedAttributes
+  };
+}
 
 function fetchRawText(urlStr: string, headers: any): Promise<string> {
   return new Promise((resolve, reject) => {

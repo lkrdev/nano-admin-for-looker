@@ -593,7 +593,7 @@ test('workflow-groups-manager handler — supports dev index_content override, i
     sdk: mockSdk,
     userId: '100',
     workflowId: 'wgm',
-    parameters: {},
+    parameters: { allow_mutations: true, restrict_to_users: ['100'] },
     instanceHost: 'dev.looker.app'
   };
 
@@ -681,14 +681,15 @@ test('workflow-groups-manager handler — enforces index.md allowlist and intern
     delete_user_attribute_user_value: async (userId: string, attrId: string) => {
       deletedOverrides.push(`${userId}:${attrId}`);
       return {};
-    }
+    },
+    all_roles: async () => []
   };
 
   const ctx: any = {
     sdk: mockSdk,
     userId: '100',
     workflowId: 'wgm',
-    parameters: {},
+    parameters: { allow_mutations: true, restrict_to_users: ['100'] },
     instanceHost: 'dev.looker.app'
   };
 
@@ -923,7 +924,7 @@ test('workflow-groups-manager handler — manage_group_members blocks add and re
     userId: '100',
     workflowId: 'groups-manager',
     instanceHost: 'dev.looker.app',
-    parameters: {}
+    parameters: { allow_mutations: true, restrict_to_users: ['100'] }
   };
 
   // 1. Adding users to any group is rejected
