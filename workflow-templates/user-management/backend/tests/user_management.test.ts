@@ -1858,3 +1858,26 @@ test('user-management: user_attributes 3-tier policy resolution (attributes[] ->
   assert.ok(!fallthroughNames.includes('models_dir'), 'implicit default_system blocks is_system attributes from default_global');
   assert.ok(!fallthroughNames.includes('locale'), 'implicit default_system blocks locale when not explicitly listed in attributes[]');
 });
+
+test('user-management: resolveManageableGroupHierarchy honors include_subgroups: false', async () => {
+  const sdk = buildMockLookerSdk();
+
+  // With include_subgroups: false, child subgroups (11, 12) must not be manageable
+  const ctxNoSubgroups = makeContext(
+    sdk,
+    {
+      user_id_limitation: { mode: 'scope_groups_minus_privileged', include_subgroups: false },
+      groups: { allow_view: true, allow_edit: true }
+    },
+    '100'
+  );
+
+  const groupsRes = await handler(ctxNoSubgroups, 'get_user_groups', { user_id: '200' });
+  const manageableIds = groupsRes.manageable_groups.map((g: any) => g.id);
+  assert.deepEqual(manageableIds, ['10']);
+
+  await assert.rejects(
+    async () => await handler(ctxNoSubgroups, 'add_user_to_group', { user_id: '200', group_id: '11' }),
+    /403 Forbidden/i
+  );
+});

@@ -255,28 +255,32 @@ export async function resolveManageableGroupHierarchy(
     queue.push({ id: scopeGid, depth: 0 });
   }
 
-  // Unlimited-hop BFS over child groups
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    const childIds = childrenByParentId.get(current.id) || [];
+  const includeSubgroups = params?.user_id_limitation?.include_subgroups !== false;
 
-    for (const childId of childIds) {
-      const nextDepth = current.depth + 1;
-      if (!visited.has(childId)) {
-        const hItem = hierarchyById.get(childId);
-        visited.set(childId, {
-          id: childId,
-          name: groupNameMap.get(childId) || `Group ${childId}`,
-          is_scope_group: adminActiveScopeGroupIds.includes(childId),
-          depth: nextDepth,
-          parent_group_ids: Array.isArray(hItem?.parent_group_ids)
-            ? hItem.parent_group_ids.map((p: any) => String(p))
-            : [current.id],
-          role_ids: Array.isArray(hItem?.role_ids)
-            ? hItem.role_ids.map((r: any) => String(r))
-            : []
-        });
-        queue.push({ id: childId, depth: nextDepth });
+  // Unlimited-hop BFS over child groups (only when include_subgroups is enabled)
+  if (includeSubgroups) {
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const childIds = childrenByParentId.get(current.id) || [];
+
+      for (const childId of childIds) {
+        const nextDepth = current.depth + 1;
+        if (!visited.has(childId)) {
+          const hItem = hierarchyById.get(childId);
+          visited.set(childId, {
+            id: childId,
+            name: groupNameMap.get(childId) || `Group ${childId}`,
+            is_scope_group: adminActiveScopeGroupIds.includes(childId),
+            depth: nextDepth,
+            parent_group_ids: Array.isArray(hItem?.parent_group_ids)
+              ? hItem.parent_group_ids.map((p: any) => String(p))
+              : [current.id],
+            role_ids: Array.isArray(hItem?.role_ids)
+              ? hItem.role_ids.map((r: any) => String(r))
+              : []
+          });
+          queue.push({ id: childId, depth: nextDepth });
+        }
       }
     }
   }
