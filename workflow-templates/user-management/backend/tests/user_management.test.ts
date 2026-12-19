@@ -1106,7 +1106,7 @@ test('user-management: create_email_credentials & delete_email_credentials enfor
     /403 Forbidden: Deleting email credentials is not permitted/i
   );
 
-  // Allowed: when profile.allow_update_email is true
+  // Allowed: when profile.allow_update_email is true and email passes format, domain, and duplicate checks
   const allowCtx = makeContext(
     sdk,
     {
@@ -1115,6 +1115,53 @@ test('user-management: create_email_credentials & delete_email_credentials enfor
     },
     '100'
   );
+
+  // Blocked even when allow_update_email is true: cross-domain, malformed/wildcard, and duplicate emails
+  await assert.rejects(
+    async () =>
+      await handler(allowCtx, 'create_email_credentials', {
+        user_id: '200',
+        email: 'attacker@evil.com'
+      }),
+    /403 Forbidden: .*email domain must match/i
+  );
+  await assert.rejects(
+    async () =>
+      await handler(allowCtx, 'create_email_credentials', {
+        user_id: '200',
+        email: 'b%b@example.com'
+      }),
+    /400 Bad Request: A valid email address is required/i
+  );
+
+  const dupSdk = buildMockLookerSdk({
+    user: async (id: string) => {
+      if (String(id) === '200') {
+        return { id: '200', email: '', group_ids: ['10'] };
+      }
+      return { id: String(id), email: 'admin@example.com', group_ids: ['10'] };
+    },
+    search_users: async (params: any) =>
+      params?.email === 'taken@example.com' ? [{ id: '201', email: 'taken@example.com' }] : [],
+    create_user_credentials_email: async () => ({})
+  });
+  const dupCtx = makeContext(
+    dupSdk,
+    {
+      profile: { allow_update_email: true },
+      credentials: { allow_email_credentials: true }
+    },
+    '100'
+  );
+  await assert.rejects(
+    async () =>
+      await handler(dupCtx, 'create_email_credentials', {
+        user_id: '200',
+        email: 'taken@example.com'
+      }),
+    /409 Conflict: A user with this email already exists/i
+  );
+
   const res = await handler(allowCtx, 'create_email_credentials', {
     user_id: '200',
     email: 'valid@example.com'
