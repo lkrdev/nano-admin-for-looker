@@ -48,6 +48,7 @@ test('crud — search on dashboards supports fields, limit, offset, has_more, an
   assert.equal(res.limit, 2);
   assert.equal(res.offset, 2);
   assert.equal(res.has_more, true);
+  assert.equal(res.scope_filtered, false);
 });
 
 test('crud — search on dashboards with self limitation enforces user_id without filter_or and strips injected owner field', async () => {
@@ -92,6 +93,7 @@ test('crud — search on dashboards with self limitation enforces user_id withou
   assert.equal(res.items[0].id, '1');
   assert.equal('user_id' in res.items[0], false);
   assert.equal(res.has_more, false);
+  assert.equal(res.scope_filtered, false);
 });
 
 test('crud — search on dashboards runs secondary slug lookup, prioritizes and deduplicates exact slug match', async () => {
@@ -172,6 +174,92 @@ test('crud — search on users uses filter_or across full_name/email and filters
 
   assert.equal(res.items.length, 1);
   assert.equal(res.items[0].id, '2');
+  assert.equal(res.scope_filtered, true);
+});
+
+test('crud — search does not leak out-of-scope record existence via has_more or sub-unit limit', async () => {
+  const capturedCalls: any[] = [];
+  const context = createTestContext({
+    userId: '1',
+    workflowId: 'scoped-dashboard-search',
+    parameters: {
+      target_object: 'dashboards',
+      user_id_limitation: { mode: 'scope_groups' },
+      supported_operations: [
+        { name: 'search', fields: ['id', 'title'], limit: 10 }
+      ]
+    },
+    sdkOptions: {
+      userGroups: { '1': ['scope_group_1'] },
+      scopeGroups: { scope_group_1: ['1', '2'] }
+    }
+  });
+
+  context.sdk.search_dashboards = async (params: any) => {
+    capturedCalls.push(params);
+    if (params.slug) {
+      // Out-of-scope exact slug match
+      return [{ id: '999', title: 'Secret Board', user_id: '99' }];
+    }
+    // Two out-of-scope matches exceeding limit=1
+    return [
+      { id: '101', title: 'Secret Alpha', user_id: '99' },
+      { id: '102', title: 'Secret Beta', user_id: '98' }
+    ];
+  };
+
+  // 1. Non-integer, sub-unit, and out-of-range limit/offset/query are rejected with HTTP 400
+  await assert.rejects(
+    () => handler(context, 'search', { query: 'Secret', limit: 0.5 }),
+    (err: any) => err?.status === 400 && /Invalid "limit"/i.test(err?.message)
+  );
+  await assert.rejects(
+    () => handler(context, 'search', { query: 'Secret', limit: 1.5 }),
+    (err: any) => err?.status === 400 && /Invalid "limit"/i.test(err?.message)
+  );
+  await assert.rejects(
+    () => handler(context, 'search', { query: 'Secret', limit: 11 }),
+    (err: any) => err?.status === 400 && /Invalid "limit"/i.test(err?.message)
+  );
+  await assert.rejects(
+    () => handler(context, 'search', { query: 'Secret', offset: -1 }),
+    (err: any) => err?.status === 400 && /Invalid "offset"/i.test(err?.message)
+  );
+  await assert.rejects(
+    () => handler(context, 'search', { query: 'Secret', offset: 1.5 }),
+    (err: any) => err?.status === 400 && /Invalid "offset"/i.test(err?.message)
+  );
+  await assert.rejects(
+    () => handler(context, 'search', { query: 'Secret', offset: 10001 }),
+    (err: any) => err?.status === 400 && /Invalid "offset"/i.test(err?.message)
+  );
+  await assert.rejects(
+    () => handler(context, 'search', { query: 'x'.repeat(257) }),
+    (err: any) => err?.status === 400 && /Invalid "query"/i.test(err?.message)
+  );
+  assert.equal(capturedCalls.length, 0);
+
+  // 2. Integer limit=1 with >=2 out-of-scope matches must NOT set has_more=true
+  capturedCalls.length = 0;
+  const intLimitRes = await handler(context, 'search', { query: 'Secret', limit: 1 });
+  assert.equal(capturedCalls[0].limit, 2);
+  assert.equal(intLimitRes.limit, 1);
+  assert.deepEqual(intLimitRes.items, []);
+  assert.equal(intLimitRes.has_more, false);
+  assert.equal(intLimitRes.scope_filtered, true);
+
+  // 3. Out-of-scope slug match must NOT flip has_more when effectiveLimit in-scope items exist
+  context.sdk.search_dashboards = async (params: any) => {
+    if (params.slug) {
+      return [{ id: '999', title: 'Secret Slug', user_id: '99' }];
+    }
+    return [{ id: '10', title: 'In-Scope Board', user_id: '2' }];
+  };
+  const slugRes = await handler(context, 'search', { query: 'aBcDeFg12345', limit: 1, offset: 0 });
+  assert.equal(slugRes.items.length, 1);
+  assert.equal(slugRes.items[0].id, '10');
+  assert.equal(slugRes.has_more, false);
+  assert.equal(slugRes.scope_filtered, true);
 });
 
 test('crud — search is rejected when not in supported_operations or unsupported by target', async () => {

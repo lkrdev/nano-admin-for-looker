@@ -35,6 +35,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
   const [dataSourceMode, setDataSourceMode] = useState<'list' | 'search' | 'idle'>('idle');
   const [searchOffset, setSearchOffset] = useState<number>(0);
   const [searchHasMore, setSearchHasMore] = useState<boolean>(false);
+  const [searchScopeFiltered, setSearchScopeFiltered] = useState<boolean>(false);
   const [lookupIdInput, setLookupIdInput] = useState<string>('');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(10);
@@ -328,6 +329,20 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
         )}
       </div>
 
+      {/* Static scope-filtering guidance (config-only, independent of query results) */}
+      {dataSourceMode === 'search' && hasSearched && searchScopeFiltered && !loading && (
+        <div
+          style={{
+            fontSize: '12px',
+            color: 'var(--text-muted)',
+            padding: '8px 12px',
+            borderTop: '1px solid var(--border-color, #e2e8f0)'
+          }}
+        >
+          Results are filtered to your scope. If you don't see an expected item, try a more specific search.
+        </div>
+      )}
+
       {/* Pagination Bar: Server-side Search Mode */}
       {dataSourceMode === 'search' && hasSearched && (items.length > 0 || searchOffset > 0) && (
         <div className="crud-pagination">
@@ -527,6 +542,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
     setHasSearched(false);
     setSearchOffset(0);
     setSearchHasMore(false);
+    setSearchScopeFiltered(false);
     setCurrentPage(1);
     if (canList) {
       fetchListData();
@@ -555,6 +571,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
       setSubmittedSearch('');
       setSearchOffset(0);
       setSearchHasMore(false);
+      setSearchScopeFiltered(false);
       if (canList) {
         fetchListData();
       } else {
@@ -695,6 +712,7 @@ const CRUDWorkflow: React.FC<WorkflowComponentProps> = ({
       setItems(dataList);
       setSearchOffset(typeof res?.offset === 'number' ? res.offset : offset);
       setSearchHasMore(Boolean(res?.has_more));
+      setSearchScopeFiltered(Boolean(res?.scope_filtered));
       addLog(`Found ${dataList.length} matching item(s).`);
     } catch (err: any) {
       console.error(err);

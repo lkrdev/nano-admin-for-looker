@@ -257,7 +257,12 @@ ff.http('nanoAdminBackend', (req: ff.Request, res: ff.Response) => {
       const statusCode = error.status || 500;
       const errMsg = error.message || String(error);
       res.status(statusCode).json({
-        error: statusCode === 403 ? 'Forbidden' : 'Internal Server Error',
+        error:
+          statusCode === 400
+            ? 'Bad Request'
+            : statusCode === 403
+              ? 'Forbidden'
+              : 'Internal Server Error',
         details: errMsg
       });
     }
