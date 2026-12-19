@@ -163,7 +163,7 @@ Register the OAuth client in Looker via the API Explorer (`register_oauth_client
 
 ## ⚙️ `index.md` Top-Level Configuration Options
 
-Your Looker project's `index.md` YAML frontmatter defines the `workflows` list along with optional top-level settings:
+Your Looker project's `index.md` file is parsed directly as pure YAML (`.md` is used so it is editable in Looker's IDE) and defines the `workflows` list along with optional top-level settings:
 
 * **`list_unauthorized_workflows`** *(optional, boolean, default: `false`)*: By default, workflows that the current user is not authorized to access are omitted from the workflow list returned to the extension. Set `list_unauthorized_workflows: true` at the top level of `index.md` to include unauthorized workflows as locked/unaccessible entries (`id`, `label`, `description`, `mount_type`, `authorized: false`) so users can see what workflows exist and request access.
 
@@ -190,7 +190,7 @@ When your `nano_admin` LookML project is deployed to production, your continuous
 ```bash
 curl -X POST "https://<your-cloud-function-url>/cache/invalidate" \
   -H "Content-Type: application/json" \
-  -H "X-Cache-Invalidation-Secret: <your-secret>" \
+  -H "X-Cache-Invalidation-Secret: <your-plaintext-secret>" \
   -d '{"instanceHost": "your-looker-instance.looker.app"}'
 ```
 
