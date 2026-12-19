@@ -298,9 +298,11 @@ export async function fetchGroupRolesMap(
 ): Promise<{
   groupsByRoleId: Map<string, Array<{ id: string; name: string }>>;
   roleIdsByGroupId: Map<string, string[]>;
+  hasErrors: boolean;
 }> {
   const groupsByRoleId = new Map<string, Array<{ id: string; name: string }>>();
   const roleIdsByGroupId = new Map<string, string[]>();
+  let hasErrors = false;
 
   if (typeof sdk.role_groups === 'function') {
     const roleGroupResults = await Promise.all(
@@ -308,13 +310,16 @@ export async function fetchGroupRolesMap(
         const roleId = String(role.id);
         try {
           const groups = await sdk.ok(sdk.role_groups(roleId, 'id,name'));
-          return { roleId, groups: groups || [] };
+          return { roleId, groups: groups || [], failed: false };
         } catch {
-          return { roleId, groups: [] };
+          return { roleId, groups: [], failed: true };
         }
       })
     );
-    for (const { roleId, groups } of roleGroupResults) {
+    for (const { roleId, groups, failed } of roleGroupResults) {
+      if (failed) {
+        hasErrors = true;
+      }
       const list = groups.map((g: any) => ({
         id: String(g.id),
         name: String(g.name || `Group ${g.id}`)
@@ -343,9 +348,11 @@ export async function fetchGroupRolesMap(
         }
       }
     } catch (err) {
-      // Ignore
+      hasErrors = true;
     }
+  } else {
+    hasErrors = true;
   }
 
-  return { groupsByRoleId, roleIdsByGroupId };
+  return { groupsByRoleId, roleIdsByGroupId, hasErrors };
 }

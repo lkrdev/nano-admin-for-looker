@@ -1,4 +1,13 @@
-import { getWorkflows, parseYamlWithStatus, resolveAuthorizedGroups } from '../../../auth_utils';
+import {
+  collectProtectedAttributeNames,
+  getWorkflows,
+  isChallengeAttributeName,
+  isUserLookerAdmin,
+  parseYamlWithStatus,
+  ProtectedAttributeSets,
+  resolveAdminRoleAndGroupIds,
+  resolveAuthorizedGroups
+} from '../../../auth_utils';
 import {
   DEFAULT_GROUP_OWNERS_ATTRIBUTE,
   GroupOwnershipRecord,
@@ -14,6 +23,8 @@ import {
   inspectUnfilteredUserManagementModeWarnings
 } from './audit_warnings';
 
+export type RestrictToUserEntry = string | { is_admin: boolean };
+
 export interface WorkflowContext {
   sdk: LookerBackendSDK | any;
   userId: string;
@@ -22,8 +33,19 @@ export interface WorkflowContext {
   parameters: {
     default_attribute_name?: string;
     default_ownership_attribute_name?: string;
+    allow_mutations?: boolean;
+    restrict_to_users?: RestrictToUserEntry[];
   };
 }
+
+const MUTATING_ACTIONS = new Set<string>([
+  'update_group_owners',
+  'create_user_attribute',
+  'create_scope_group',
+  'toggle_group_scope',
+  'remove_user_attribute_override',
+  'manage_group_members'
+]);
 
 export const handler = async (
   context: WorkflowContext,
@@ -35,31 +57,51 @@ export const handler = async (
     context.parameters?.default_attribute_name || 'nano_admin_is_workflow_scope_group';
   const defaultOwnerAttr =
     context.parameters?.default_ownership_attribute_name || DEFAULT_GROUP_OWNERS_ATTRIBUTE;
+  const allowMutations = Boolean(context.parameters?.allow_mutations);
+  const isMutating = MUTATING_ACTIONS.has(action);
+
+  if (isMutating && !allowMutations) {
+    throw {
+      status: 403,
+      message: `403 Forbidden: Action "${action}" is disabled because this workflow-groups-manager instance is read-only (set parameters.allow_mutations: true to enable mutations).`
+    };
+  }
+
+  await assertUserAllowedByRestrictToUsers(
+    sdk,
+    context.userId,
+    context.parameters?.restrict_to_users,
+    isMutating
+  );
 
   if (action === 'get_groups_audit') {
     const indexContentOverride =
       typeof payload?.index_content === 'string' && payload.index_content.trim()
         ? payload.index_content
         : undefined;
-    return await executeGroupsAudit(
+    const auditResult = await executeGroupsAudit(
       sdk,
       defaultAttr,
       defaultOwnerAttr,
       context.instanceHost,
       indexContentOverride
     );
+    return {
+      ...auditResult,
+      allow_mutations: allowMutations
+    };
   }
 
   if (action === 'inspect_group') {
     const groupId = String(payload?.group_id || '').trim();
     const ownerAttr = String(payload?.ownership_attribute_name || defaultOwnerAttr).trim();
-    const { ownershipAttributes } = await resolveConfiguredAttributeAllowlists(
+    const { ownershipAttributes, protectedSets } = await resolveConfiguredAttributeAllowlists(
       sdk,
       defaultAttr,
       defaultOwnerAttr,
       context.instanceHost
     );
-    await assertAuthorizedAttribute(sdk, ownerAttr, ownershipAttributes, 'Group Ownership');
+    await assertAuthorizedAttribute(sdk, ownerAttr, ownershipAttributes, 'Group Ownership', protectedSets);
     return await inspectSingleGroup(sdk, groupId, defaultAttr, ownerAttr);
   }
 
@@ -69,26 +111,26 @@ export const handler = async (
     const operation = String(payload?.operation || 'add').trim() as 'add' | 'remove';
     const ownerType = String(payload?.owner_type || 'user').trim() as 'user' | 'group';
     const ownerId = String(payload?.owner_id || '').trim();
-    const { ownershipAttributes } = await resolveConfiguredAttributeAllowlists(
+    const { ownershipAttributes, protectedSets } = await resolveConfiguredAttributeAllowlists(
       sdk,
       defaultAttr,
       defaultOwnerAttr,
       context.instanceHost
     );
-    await assertAuthorizedAttribute(sdk, ownerAttr, ownershipAttributes, 'Group Ownership');
+    await assertAuthorizedAttribute(sdk, ownerAttr, ownershipAttributes, 'Group Ownership', protectedSets);
     return await mutateGroupOwnerSpecifier(sdk, groupId, ownerAttr, operation, ownerType, ownerId);
   }
 
   if (action === 'create_user_attribute') {
     const attrName = String(payload?.attribute_name || defaultAttr).trim();
     const label = String(payload?.label || 'Nano Admin Workflow Scope Group').trim();
-    const { scopeAttributes } = await resolveConfiguredAttributeAllowlists(
+    const { scopeAttributes, protectedSets } = await resolveConfiguredAttributeAllowlists(
       sdk,
       defaultAttr,
       defaultOwnerAttr,
       context.instanceHost
     );
-    await assertAuthorizedAttribute(sdk, attrName, scopeAttributes, 'Scope Group');
+    await assertAuthorizedAttribute(sdk, attrName, scopeAttributes, 'Scope Group', protectedSets);
     return await createScopeUserAttribute(sdk, attrName, label);
   }
 
@@ -98,13 +140,13 @@ export const handler = async (
     const userIds = Array.isArray(payload?.user_ids)
       ? payload.user_ids.map((id: any) => String(id))
       : [];
-    const { scopeAttributes } = await resolveConfiguredAttributeAllowlists(
+    const { scopeAttributes, protectedSets } = await resolveConfiguredAttributeAllowlists(
       sdk,
       defaultAttr,
       defaultOwnerAttr,
       context.instanceHost
     );
-    await assertAuthorizedAttribute(sdk, attrName, scopeAttributes, 'Scope Group');
+    await assertAuthorizedAttribute(sdk, attrName, scopeAttributes, 'Scope Group', protectedSets);
     return await createScopeGroup(sdk, groupName, attrName, userIds);
   }
 
@@ -112,26 +154,29 @@ export const handler = async (
     const groupId = String(payload?.group_id || '').trim();
     const attrName = String(payload?.attribute_name || defaultAttr).trim();
     const enable = Boolean(payload?.enable);
-    const { scopeAttributes } = await resolveConfiguredAttributeAllowlists(
+    const { scopeAttributes, protectedSets } = await resolveConfiguredAttributeAllowlists(
       sdk,
       defaultAttr,
       defaultOwnerAttr,
       context.instanceHost
     );
-    await assertAuthorizedAttribute(sdk, attrName, scopeAttributes, 'Scope Group');
+    await assertAuthorizedAttribute(sdk, attrName, scopeAttributes, 'Scope Group', protectedSets);
+    if (enable) {
+      await assertGroupEligibleForScopeTagging(sdk, groupId, context.instanceHost);
+    }
     return await toggleGroupScopeAttribute(sdk, groupId, attrName, enable);
   }
 
   if (action === 'remove_user_attribute_override') {
     const userId = String(payload?.user_id || '').trim();
     const attributeId = String(payload?.attribute_id || '').trim();
-    const { scopeAttributes } = await resolveConfiguredAttributeAllowlists(
+    const { scopeAttributes, protectedSets } = await resolveConfiguredAttributeAllowlists(
       sdk,
       defaultAttr,
       defaultOwnerAttr,
       context.instanceHost
     );
-    await assertAuthorizedScopeAttributeById(sdk, attributeId, scopeAttributes);
+    await assertAuthorizedScopeAttributeById(sdk, attributeId, scopeAttributes, protectedSets);
     return await removeUserAttributeOverride(sdk, userId, attributeId);
   }
 
@@ -161,10 +206,60 @@ export const handler = async (
 
 // --- Hoisted Pure Helpers ---
 
-const INTERNAL_BLOCKED_ATTRIBUTE_NAMES = new Set<string>([
-  'nano_admin_challenge',
-  'nano_admin_admin_extension_nano_admin_challenge'
-]);
+/**
+ * Enforces `restrict_to_users` on mutating actions (defaulting to `[{ is_admin: true }]` when
+ * omitted on a mutating workflow) and on read-only actions when explicitly configured.
+ */
+async function assertUserAllowedByRestrictToUsers(
+  sdk: any,
+  userId: string,
+  configuredEntries: RestrictToUserEntry[] | undefined,
+  isMutating: boolean
+): Promise<void> {
+  const effectiveEntries: RestrictToUserEntry[] | null =
+    configuredEntries !== undefined
+      ? Array.isArray(configuredEntries)
+        ? configuredEntries
+        : []
+      : isMutating
+        ? [{ is_admin: true }]
+        : null;
+
+  if (effectiveEntries === null) {
+    return;
+  }
+
+  if (effectiveEntries.length === 0) {
+    throw {
+      status: 403,
+      message: '403 Forbidden: restrict_to_users is empty; no users are permitted to execute this action.'
+    };
+  }
+
+  const cleanUserId = String(userId || '').trim();
+  let allowLookerAdmins = false;
+  for (const entry of effectiveEntries) {
+    if (typeof entry === 'string' || typeof entry === 'number') {
+      if (cleanUserId && String(entry).trim() === cleanUserId) {
+        return;
+      }
+    } else if (entry && typeof entry === 'object' && entry.is_admin === true) {
+      allowLookerAdmins = true;
+    }
+  }
+
+  if (allowLookerAdmins && cleanUserId) {
+    const isAdmin = await isUserLookerAdmin(sdk, cleanUserId);
+    if (isAdmin) {
+      return;
+    }
+  }
+
+  throw {
+    status: 403,
+    message: `403 Forbidden: User "${cleanUserId}" is not authorized by restrict_to_users for this workflow.`
+  };
+}
 
 function classifyScopeAttributeValue(rawValue: unknown): 'yes' | 'non_yes' | 'empty' {
   const clean = String(rawValue ?? '').trim().toLowerCase();
@@ -172,16 +267,30 @@ function classifyScopeAttributeValue(rawValue: unknown): 'yes' | 'non_yes' | 'em
   return clean === 'yes' ? 'yes' : 'non_yes';
 }
 
-function isInternalBlockedAttribute(attrName: string, attrObj?: any): boolean {
+function isInternalBlockedAttribute(
+  attrName: string,
+  attrObj?: any,
+  protectedSets?: ProtectedAttributeSets,
+  kindLabel?: 'Scope Group' | 'Group Ownership'
+): boolean {
   const lower = attrName.trim().toLowerCase();
-  if (
-    INTERNAL_BLOCKED_ATTRIBUTE_NAMES.has(lower) ||
-    lower.endsWith('_nano_admin_challenge')
-  ) {
+  if (isChallengeAttributeName(lower)) {
     return true;
   }
   if (attrObj?.is_system) {
     return true;
+  }
+  if (protectedSets) {
+    if (protectedSets.challengeAttributes.has(lower) || protectedSets.scopePrefixAttributes.has(lower)) {
+      return true;
+    }
+    // Prevent cross-purpose misuse between Scope Group and Group Ownership control attributes
+    if (kindLabel === 'Scope Group' && protectedSets.ownershipAttributes.has(lower)) {
+      return true;
+    }
+    if (kindLabel === 'Group Ownership' && protectedSets.scopeAttributes.has(lower)) {
+      return true;
+    }
   }
   return false;
 }
@@ -191,19 +300,21 @@ async function resolveConfiguredAttributeAllowlists(
   defaultAttributeName: string,
   defaultOwnershipAttributeName: string,
   instanceHost?: string
-): Promise<{ scopeAttributes: Set<string>; ownershipAttributes: Set<string> }> {
+): Promise<{
+  scopeAttributes: Set<string>;
+  ownershipAttributes: Set<string>;
+  protectedSets: ProtectedAttributeSets;
+}> {
   const scopeAttributes = new Set<string>();
   const ownershipAttributes = new Set<string>();
 
   if (defaultAttributeName) scopeAttributes.add(defaultAttributeName.trim());
   if (defaultOwnershipAttributeName) ownershipAttributes.add(defaultOwnershipAttributeName.trim());
 
-  let workflowsConfig: any = { workflows: [] };
-  try {
-    workflowsConfig = await getWorkflows(sdk, instanceHost);
-  } catch (err) {
-    // Fallback to defaults if index.md fetch fails
-  }
+  const [workflowsConfig, protectedSets] = await Promise.all([
+    getWorkflows(sdk, instanceHost).catch(() => ({ workflows: [] })),
+    collectProtectedAttributeNames(sdk, { instanceHost })
+  ]);
 
   const workflows: any[] = Array.isArray(workflowsConfig?.workflows)
     ? workflowsConfig.workflows
@@ -219,20 +330,21 @@ async function resolveConfiguredAttributeAllowlists(
     }
   }
 
-  return { scopeAttributes, ownershipAttributes };
+  return { scopeAttributes, ownershipAttributes, protectedSets };
 }
 
 async function assertAuthorizedAttribute(
   sdk: any,
   attributeName: string,
   allowlist: Set<string>,
-  kindLabel: string
+  kindLabel: 'Scope Group' | 'Group Ownership',
+  protectedSets?: ProtectedAttributeSets
 ): Promise<void> {
   const cleanName = String(attributeName || '').trim();
   if (!cleanName) {
     throw { status: 400, message: `${kindLabel} attribute name is required.` };
   }
-  if (isInternalBlockedAttribute(cleanName)) {
+  if (isInternalBlockedAttribute(cleanName, undefined, protectedSets, kindLabel)) {
     throw { status: 403, message: `403 Forbidden: Attribute "${cleanName}" is system-protected.` };
   }
   if (!allowlist.has(cleanName)) {
@@ -244,7 +356,7 @@ async function assertAuthorizedAttribute(
 
   const allAttrs = await sdk.ok(sdk.all_user_attributes({ fields: 'id,name,is_system' }));
   const existing = (allAttrs || []).find((a: any) => a.name === cleanName);
-  if (existing && isInternalBlockedAttribute(cleanName, existing)) {
+  if (existing && isInternalBlockedAttribute(cleanName, existing, protectedSets, kindLabel)) {
     throw { status: 403, message: `403 Forbidden: Attribute "${cleanName}" is system-protected.` };
   }
 }
@@ -252,7 +364,8 @@ async function assertAuthorizedAttribute(
 async function assertAuthorizedScopeAttributeById(
   sdk: any,
   attributeId: string,
-  scopeAllowlist: Set<string>
+  scopeAllowlist: Set<string>,
+  protectedSets?: ProtectedAttributeSets
 ): Promise<void> {
   const cleanId = String(attributeId || '').trim();
   if (!cleanId) {
@@ -266,7 +379,7 @@ async function assertAuthorizedScopeAttributeById(
   }
 
   const attrName = String(attrObj.name || '').trim();
-  if (isInternalBlockedAttribute(attrName, attrObj)) {
+  if (isInternalBlockedAttribute(attrName, attrObj, protectedSets, 'Scope Group')) {
     throw { status: 403, message: `403 Forbidden: Attribute "${attrName}" is system-protected.` };
   }
   if (!scopeAllowlist.has(attrName)) {
@@ -274,6 +387,59 @@ async function assertAuthorizedScopeAttributeById(
       status: 403,
       message: `403 Forbidden: Attribute "${attrName}" is not an authorized Scope Group attribute in index.md.`
     };
+  }
+}
+
+/**
+ * Footgun guard: prevents tagging privileged Looker Admin groups (direct or transitive),
+ * built-in system groups (such as "All Users"), or workflow `authorized_groups` as Scope Groups.
+ */
+async function assertGroupEligibleForScopeTagging(
+  sdk: any,
+  groupId: string,
+  instanceHost?: string
+): Promise<void> {
+  if (!groupId) {
+    throw new Error('400 Bad Request: group_id is required.');
+  }
+
+  // 1. Block built-in system groups (e.g. "All Users")
+  let groupObj: any = null;
+  if (typeof sdk.group === 'function') {
+    groupObj = await sdk.ok(sdk.group(groupId, 'id,name'));
+  } else if (typeof sdk.all_groups === 'function') {
+    const groups = await sdk.ok(sdk.all_groups({ fields: 'id,name' }));
+    groupObj = (groups || []).find((g: any) => String(g.id) === groupId) || null;
+  }
+  if (groupObj && String(groupObj.name || '').trim().toLowerCase() === 'all users') {
+    throw new Error(
+      `403 Forbidden: Built-in system group "${groupObj.name}" cannot be tagged as a Scope Group.`
+    );
+  }
+
+  // 2. Block groups referenced in any workflow's authorized_groups in index.md
+  const workflowsConfig = await getWorkflows(sdk, instanceHost);
+  const workflows: any[] = Array.isArray(workflowsConfig?.workflows)
+    ? workflowsConfig.workflows
+    : [];
+  const referencedAuthGroupIds = new Set<string>();
+  for (const wf of workflows) {
+    for (const gid of resolveAuthorizedGroups(wf.authorized_groups, instanceHost)) {
+      referencedAuthGroupIds.add(String(gid));
+    }
+  }
+  if (referencedAuthGroupIds.has(groupId)) {
+    throw new Error(
+      `403 Forbidden: Group "${groupId}" is referenced in workflow authorized_groups and cannot be tagged as a Scope Group.`
+    );
+  }
+
+  // 3. Block Looker Admin / privileged groups (direct or via ancestor hierarchy; fails closed on API error)
+  const { adminGroupIds } = await resolveAdminRoleAndGroupIds(sdk);
+  if (adminGroupIds.has(groupId)) {
+    throw new Error(
+      `403 Forbidden: Privileged/Admin group "${groupId}" cannot be tagged as a Scope Group.`
+    );
   }
 }
 

@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 export interface GroupInspectionModalProps {
   groupId: string;
   hostOrigin: string;
+  allowMutations?: boolean;
   onClose: () => void;
   onGroupUpdated: () => void;
   onInspectGroup: (groupId: string) => void;
@@ -14,6 +15,7 @@ export interface GroupInspectionModalProps {
 export const GroupInspectionModal: React.FC<GroupInspectionModalProps> = ({
   groupId,
   hostOrigin,
+  allowMutations = false,
   onClose,
   onGroupUpdated,
   onInspectGroup,
@@ -174,6 +176,7 @@ export const GroupInspectionModal: React.FC<GroupInspectionModalProps> = ({
             {/* Group Owners Tab */}
             {activeTab === 'owners' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                {allowMutations && (
                 <div style={actionBoxStyle}>
                   <div style={{ fontSize: '12px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
                     Assign Group Owner (<code>{data?.group?.ownership_attribute_name || 'nano_admin_group_owners'}</code>)
@@ -216,6 +219,7 @@ export const GroupInspectionModal: React.FC<GroupInspectionModalProps> = ({
                     </button>
                   </div>
                 </div>
+                )}
 
                 <div style={{ border: '1px solid #e2e8f0', borderRadius: '6px', overflow: 'hidden' }}>
                   {owners.length > 0 ? (
@@ -243,13 +247,15 @@ export const GroupInspectionModal: React.FC<GroupInspectionModalProps> = ({
                               <code>{o.type === 'group' ? `g:${o.id}` : `u:${o.id}`}</code>
                             </td>
                             <td style={{ padding: '8px 12px', textAlign: 'right' }}>
-                              <button
-                                onClick={() => handleRemoveOwner(o.type, o.id)}
-                                disabled={actionLoading}
-                                style={dangerBtnSmallStyle}
-                              >
-                                Remove Owner
-                              </button>
+                              {allowMutations && (
+                                <button
+                                  onClick={() => handleRemoveOwner(o.type, o.id)}
+                                  disabled={actionLoading}
+                                  style={dangerBtnSmallStyle}
+                                >
+                                  Remove Owner
+                                </button>
+                              )}
                             </td>
                           </tr>
                         ))}

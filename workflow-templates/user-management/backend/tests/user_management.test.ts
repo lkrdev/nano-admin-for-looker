@@ -1106,7 +1106,7 @@ test('user-management: create_email_credentials & delete_email_credentials enfor
     /403 Forbidden: Deleting email credentials is not permitted/i
   );
 
-  // Allowed: when profile.allow_update_email is true
+  // Allowed: when profile.allow_update_email is true and email passes format, domain, and duplicate checks
   const allowCtx = makeContext(
     sdk,
     {
@@ -1115,6 +1115,53 @@ test('user-management: create_email_credentials & delete_email_credentials enfor
     },
     '100'
   );
+
+  // Blocked even when allow_update_email is true: cross-domain, malformed/wildcard, and duplicate emails
+  await assert.rejects(
+    async () =>
+      await handler(allowCtx, 'create_email_credentials', {
+        user_id: '200',
+        email: 'attacker@evil.com'
+      }),
+    /403 Forbidden: .*email domain must match/i
+  );
+  await assert.rejects(
+    async () =>
+      await handler(allowCtx, 'create_email_credentials', {
+        user_id: '200',
+        email: 'b%b@example.com'
+      }),
+    /400 Bad Request: A valid email address is required/i
+  );
+
+  const dupSdk = buildMockLookerSdk({
+    user: async (id: string) => {
+      if (String(id) === '200') {
+        return { id: '200', email: '', group_ids: ['10'] };
+      }
+      return { id: String(id), email: 'admin@example.com', group_ids: ['10'] };
+    },
+    search_users: async (params: any) =>
+      params?.email === 'taken@example.com' ? [{ id: '201', email: 'taken@example.com' }] : [],
+    create_user_credentials_email: async () => ({})
+  });
+  const dupCtx = makeContext(
+    dupSdk,
+    {
+      profile: { allow_update_email: true },
+      credentials: { allow_email_credentials: true }
+    },
+    '100'
+  );
+  await assert.rejects(
+    async () =>
+      await handler(dupCtx, 'create_email_credentials', {
+        user_id: '200',
+        email: 'taken@example.com'
+      }),
+    /409 Conflict: A user with this email already exists/i
+  );
+
   const res = await handler(allowCtx, 'create_email_credentials', {
     user_id: '200',
     email: 'valid@example.com'
@@ -1494,15 +1541,28 @@ test('user-management: update_user_profile enforces email format, admin domain m
 
   const ctx = makeContext(sdk, { profile: { allow_update_email: true } }, '100');
 
-  // 1. Wildcard/invalid email rejected with 400
+  // 1. Wildcard/invalid/ReDoS emails rejected immediately with 400
+  const startMs = Date.now();
   await assert.rejects(
     async () =>
       await handler(ctx, 'update_user_profile', {
         user_id: '200',
-        email: 'b%b@example.com'
+        email: `a@${'.'.repeat(80_000)}@`
       }),
     /400 Bad Request: A valid email address is required/
   );
+  assert.ok(Date.now() - startMs < 200, 'ReDoS email input must be rejected in linear time');
+
+  for (const invalidEmail of ['b%b@example.com', 'a@..example.com', 'a@.example.com', 'a@example.com.', `${'a'.repeat(245)}@example.com`]) {
+    await assert.rejects(
+      async () =>
+        await handler(ctx, 'update_user_profile', {
+          user_id: '200',
+          email: invalidEmail
+        }),
+      /400 Bad Request: A valid email address is required/
+    );
+  }
   assert.equal(searchCalls, 0);
 
   // 2. Cross-domain email rejected with 403 before search_users
@@ -1857,4 +1917,76 @@ test('user-management: user_attributes 3-tier policy resolution (attributes[] ->
   assert.ok(fallthroughNames.includes('tenant_a_region'), 'omitted default_in_scope falls through to default_global');
   assert.ok(!fallthroughNames.includes('models_dir'), 'implicit default_system blocks is_system attributes from default_global');
   assert.ok(!fallthroughNames.includes('locale'), 'implicit default_system blocks locale when not explicitly listed in attributes[]');
+});
+
+test('user-management: resolveManageableGroupHierarchy honors include_subgroups: false', async () => {
+  const sdk = buildMockLookerSdk();
+
+  // With include_subgroups: false, child subgroups (11, 12) must not be manageable
+  const ctxNoSubgroups = makeContext(
+    sdk,
+    {
+      user_id_limitation: { mode: 'scope_groups_minus_privileged', include_subgroups: false },
+      groups: { allow_view: true, allow_edit: true }
+    },
+    '100'
+  );
+
+  const groupsRes = await handler(ctxNoSubgroups, 'get_user_groups', { user_id: '200' });
+  const manageableIds = groupsRes.manageable_groups.map((g: any) => g.id);
+  assert.deepEqual(manageableIds, ['10']);
+
+  await assert.rejects(
+    async () => await handler(ctxNoSubgroups, 'add_user_to_group', { user_id: '200', group_id: '11' }),
+    /403 Forbidden/i
+  );
+});
+
+test('user-management: filterGroupsByAdminCapabilities fails closed when role or hierarchy lookups fail', async () => {
+  const scopeGroupsParams = {
+    user_id_limitation: { mode: 'scope_groups' },
+    groups: { allow_view: true, allow_edit: true }
+  };
+
+  // 1. all_roles fails -> no groups manageable
+  const sdkRolesFail = buildMockLookerSdk({
+    all_roles: async () => {
+      throw new Error('Looker all_roles transient 500');
+    }
+  });
+  const ctxRolesFail = makeContext(sdkRolesFail, scopeGroupsParams, '100');
+  const resRolesFail = await handler(ctxRolesFail, 'get_user_groups', { user_id: '200' });
+  assert.deepEqual(resRolesFail.manageable_groups, []);
+  await assert.rejects(
+    async () => await handler(ctxRolesFail, 'add_user_to_group', { user_id: '200', group_id: '10' }),
+    /403 Forbidden/i
+  );
+
+  // 2. search_groups_with_hierarchy fails -> no groups manageable
+  const sdkHierarchyFail = buildMockLookerSdk({
+    search_groups_with_hierarchy: async () => {
+      throw new Error('Looker hierarchy lookup failed');
+    }
+  });
+  const ctxHierarchyFail = makeContext(sdkHierarchyFail, scopeGroupsParams, '100');
+  const resHierarchyFail = await handler(ctxHierarchyFail, 'get_user_groups', { user_id: '200' });
+  assert.deepEqual(resHierarchyFail.manageable_groups, []);
+  await assert.rejects(
+    async () => await handler(ctxHierarchyFail, 'add_user_to_group', { user_id: '200', group_id: '10' }),
+    /403 Forbidden/i
+  );
+
+  // 3. role_groups fails for a role -> no groups manageable
+  const sdkRoleGroupsFail = buildMockLookerSdk({
+    role_groups: async () => {
+      throw new Error('Looker role_groups failed');
+    }
+  });
+  const ctxRoleGroupsFail = makeContext(sdkRoleGroupsFail, scopeGroupsParams, '100');
+  const resRoleGroupsFail = await handler(ctxRoleGroupsFail, 'get_user_groups', { user_id: '200' });
+  assert.deepEqual(resRoleGroupsFail.manageable_groups, []);
+  await assert.rejects(
+    async () => await handler(ctxRoleGroupsFail, 'add_user_to_group', { user_id: '200', group_id: '10' }),
+    /403 Forbidden/i
+  );
 });

@@ -138,7 +138,7 @@ test('authenticateRequestAsync — supports both OAuth Bearer and Server Proxy c
     assert.equal(unauthOAuthRes.status, 'missing');
     assert.equal(unauthOAuthRes.authMode, 'oauth');
 
-    // 3. Server Proxy challenge success
+    // 3. Server Proxy challenge success on server_proxy-configured instance
     const challengeToken = generateChallengeToken('public.looker.app', '15');
     const proxyReq: any = {
       headers: {
@@ -152,6 +152,40 @@ test('authenticateRequestAsync — supports both OAuth Bearer and Server Proxy c
     assert.equal(proxyRes.status, 'valid');
     assert.equal(proxyRes.userId, '15');
     assert.equal(proxyRes.authMode, 'server_proxy');
+
+    // 4. Downgrade attempt: looker-attribute-challenge (even validly signed!) on OAuth-configured instance is rejected as authMode: 'oauth'
+    const oauthHostChallenge = generateChallengeToken('private.looker.app', '7');
+    const downgradeReq: any = {
+      headers: {
+        authorization: `looker-attribute-challenge ${oauthHostChallenge}`,
+        'x-looker-user-id': '7',
+        'x-looker-host': 'private.looker.app'
+      },
+      body: {}
+    };
+    const downgradeRes = await authenticateRequestAsync(downgradeReq, mockFetchUser);
+    assert.equal(downgradeRes.status, 'invalid');
+    assert.equal(downgradeRes.authMode, 'oauth');
+    assert.equal(downgradeRes.trustedUserId, null);
+
+    // 5. Reverse mismatch: Bearer token on server_proxy-configured instance is rejected without OAuth verification or triggering challenge refresh
+    let oauthFetchCalled = false;
+    const bearerOnProxyReq: any = {
+      headers: {
+        authorization: 'Bearer oauth_token_user_7',
+        'x-looker-user-id': '7',
+        'x-looker-host': 'public.looker.app'
+      },
+      body: {}
+    };
+    const bearerOnProxyRes = await authenticateRequestAsync(bearerOnProxyReq, async () => {
+      oauthFetchCalled = true;
+      return { statusCode: 200, body: JSON.stringify({ id: 7 }) };
+    });
+    assert.equal(bearerOnProxyRes.status, 'invalid');
+    assert.equal(bearerOnProxyRes.authMode, 'server_proxy');
+    assert.equal(bearerOnProxyRes.trustedUserId, null);
+    assert.equal(oauthFetchCalled, false);
   } finally {
     process.env.LOOKER_ALLOWED_INSTANCES = prevAllowed;
     process.env.LOOKER_INSTANCE_AUTH_MODES = prevModes;

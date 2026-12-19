@@ -163,7 +163,7 @@ Register the OAuth client in Looker via the API Explorer (`register_oauth_client
 
 ## ⚙️ `index.md` Top-Level Configuration Options
 
-Your Looker project's `index.md` YAML frontmatter defines the `workflows` list along with optional top-level settings:
+Your Looker project's `index.md` file is parsed directly as pure YAML (`.md` is used so it is editable in Looker's IDE) and defines the `workflows` list along with optional top-level settings:
 
 * **`list_unauthorized_workflows`** *(optional, boolean, default: `false`)*: By default, workflows that the current user is not authorized to access are omitted from the workflow list returned to the extension. Set `list_unauthorized_workflows: true` at the top level of `index.md` to include unauthorized workflows as locked/unaccessible entries (`id`, `label`, `description`, `mount_type`, `authorized: false`) so users can see what workflows exist and request access.
 
@@ -181,7 +181,7 @@ workflows:
 To avoid fetching `index.md` from Looker on every request, the backend caches the parsed `index.md` configuration in memory per Looker instance host.
 
 * **`ADMIN_PAGES_CACHE_DURATION_MS`**: Controls the in-memory cache TTL in milliseconds. Defaults to **`60000`** (1 minute). Set to `0` to disable caching.
-* **`CACHE_INVALIDATION_SECRET_SHA256`** *(optional)*: A 64-character hex SHA-256 hash of a shared secret (e.g., `printf '%s' 'your-secret' | sha256sum`). When set on the Cloud Function (or via `cache_invalidation_secret_sha256` in `deploy-config.json`), `POST /cache/invalidate` requires the plaintext secret via either the `X-Cache-Invalidation-Secret: <secret>` header or `Authorization: Bearer <secret>`, hashes it with SHA-256, and verifies it using constant-time comparison.
+* **`CACHE_INVALIDATION_SECRET_SHA256`** *(required to enable `/cache/invalidate`)*: A 64-character hex SHA-256 hash of a shared secret (e.g., `printf '%s' 'your-secret' | sha256sum`). When unset or empty, `POST /cache/invalidate` fails closed with `403 Forbidden`. When set to a SHA-256 digest on the Cloud Function (or via `cache_invalidation_secret_sha256` in `deploy-config.json`), `POST /cache/invalidate` requires the plaintext secret via either the `X-Cache-Invalidation-Secret: <secret>` header or `Authorization: Bearer <secret>`, hashes it with SHA-256, and verifies it using constant-time comparison. Set to the exact keyword `OPEN` only if you intentionally want unauthenticated cache invalidation.
 
 ### Invalidating the Cache from CI/CD
 
@@ -190,10 +190,10 @@ When your `nano_admin` LookML project is deployed to production, your continuous
 ```bash
 curl -X POST "https://<your-cloud-function-url>/cache/invalidate" \
   -H "Content-Type: application/json" \
-  -H "X-Cache-Invalidation-Secret: <your-secret>" \
+  -H "X-Cache-Invalidation-Secret: <your-plaintext-secret>" \
   -d '{"instanceHost": "your-looker-instance.looker.app"}'
 ```
 
 * Omit the JSON body (or `instanceHost`) to clear cached `index.md` entries for all instances on the handling Cloud Function instance.
-* If `CACHE_INVALIDATION_SECRET_SHA256` is not configured, the `X-Cache-Invalidation-Secret` / `Authorization` header is not required.
+* If `CACHE_INVALIDATION_SECRET_SHA256` is unset, `POST /cache/invalidate` returns `403 Forbidden` (set to `OPEN` to explicitly opt into unauthenticated requests without the secret header).
 * Note: Because Cloud Functions Gen 2 can scale across multiple warm instances, each instance maintains its own in-memory cache bounded by `ADMIN_PAGES_CACHE_DURATION_MS` (1 minute by default).

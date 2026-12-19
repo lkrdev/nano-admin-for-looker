@@ -6,7 +6,22 @@
   "parameters": {
     "default_attribute_name": {
       "type": "string",
+      "default": "nano_admin_is_workflow_scope_group",
       "description": "Default group user attribute name for Scope Groups (default: 'nano_admin_is_workflow_scope_group')"
+    },
+    "default_ownership_attribute_name": {
+      "type": "string",
+      "default": "nano_admin_group_owners",
+      "description": "Default group user attribute name for Group Ownership (default: 'nano_admin_group_owners')"
+    },
+    "allow_mutations": {
+      "type": "boolean",
+      "default": false,
+      "description": "Controls whether mutating actions (tagging/creating Scope Groups, editing Group Owners, clearing user overrides, removing Scope Group members) are enabled. Defaults to false (read-only audit mode)."
+    },
+    "restrict_to_users": {
+      "type": "array",
+      "description": "Secondary user-level authorization allowlist accepting Looker user IDs (e.g. '42') and/or { is_admin: true }. Defaults to [{ is_admin: true }] when allow_mutations is true; optional on read-only audit instances."
     }
   }
 }

@@ -4,6 +4,7 @@ import {
   WorkflowContext
 } from '../types';
 import { assertTargetUserInScope } from '../scope';
+import { validateTargetEmailForAdmin } from './users';
 
 export async function getUserCredentialsAction(
   context: WorkflowContext,
@@ -141,6 +142,8 @@ export async function createEmailCredentialsAction(
       '403 Forbidden: Setting or changing a user\'s email address is not permitted when allow_update_email is disabled.'
     );
   }
+
+  await validateTargetEmailForAdmin(context.sdk, context.userId, requestedEmail, targetUserId);
 
   await context.sdk.ok(
     context.sdk.create_user_credentials_email(targetUserId, { email: requestedEmail })

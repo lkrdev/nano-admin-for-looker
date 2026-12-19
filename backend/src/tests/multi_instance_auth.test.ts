@@ -515,7 +515,7 @@ test('workflow-groups-manager audit_warnings — detects group-owners overlap wi
             group_id: '10',
             attribute_id: 'attr_owners',
             attribute_name: 'nano_admin_group_owners',
-            raw_value: 'u:100,g:5',
+            raw_value: JSON.stringify([{ u: '100' }, { g: '5' }]),
             specifiers: [
               { type: 'user' as const, id: '100' },
               { type: 'group' as const, id: '5' }
@@ -553,7 +553,7 @@ test('workflow-groups-manager audit_warnings — detects group-owners overlap wi
 });
 
 test('workflow-groups-manager handler — supports dev index_content override, inspect_group, and update_group_owners', async () => {
-  const ownerValues = new Map<string, string>([['10', 'u:100']]);
+  const ownerValues = new Map<string, string>([['10', JSON.stringify([{ u: '100' }])]]);
   const mockSdk: any = {
     ok: async (val: any) => await val,
     all_groups: async () => [
@@ -593,7 +593,7 @@ test('workflow-groups-manager handler — supports dev index_content override, i
     sdk: mockSdk,
     userId: '100',
     workflowId: 'wgm',
-    parameters: {},
+    parameters: { allow_mutations: true, restrict_to_users: ['100'] },
     instanceHost: 'dev.looker.app'
   };
 
@@ -641,7 +641,7 @@ test('workflow-groups-manager handler — supports dev index_content override, i
     owner_id: '20',
     operation: 'add'
   });
-  assert.equal(updateOwnersRes.raw_value, 'u:100,g:20');
+  assert.equal(updateOwnersRes.raw_value, JSON.stringify([{ u: '100' }, { g: '20' }]));
 });
 
 test('workflow-groups-manager handler — enforces index.md allowlist and internal blocklist on attribute mutations', async () => {
@@ -681,14 +681,15 @@ test('workflow-groups-manager handler — enforces index.md allowlist and intern
     delete_user_attribute_user_value: async (userId: string, attrId: string) => {
       deletedOverrides.push(`${userId}:${attrId}`);
       return {};
-    }
+    },
+    all_roles: async () => []
   };
 
   const ctx: any = {
     sdk: mockSdk,
     userId: '100',
     workflowId: 'wgm',
-    parameters: {},
+    parameters: { allow_mutations: true, restrict_to_users: ['100'] },
     instanceHost: 'dev.looker.app'
   };
 
@@ -841,7 +842,7 @@ test('checkRateLimit & authenticateRequest — reject >10 char X-Looker-User-ID 
         }
       } as any);
       assert.equal(badIdRes.status, 'invalid');
-      assert.equal(badIdRes.trustedUserId, '');
+      assert.equal(badIdRes.trustedUserId, null);
     }
 
     // 2. Per-IP limit (10 / 5min) blocks rotating X-Looker-User-ID from same IP,
@@ -923,7 +924,7 @@ test('workflow-groups-manager handler — manage_group_members blocks add and re
     userId: '100',
     workflowId: 'groups-manager',
     instanceHost: 'dev.looker.app',
-    parameters: {}
+    parameters: { allow_mutations: true, restrict_to_users: ['100'] }
   };
 
   // 1. Adding users to any group is rejected

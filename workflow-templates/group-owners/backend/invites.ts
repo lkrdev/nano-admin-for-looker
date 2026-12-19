@@ -13,9 +13,25 @@ export interface GroupScopeUsage {
   attribute_name: string;
 }
 
-const INVITE_ENTRY_REGEX = /^u:([1-9]\d{0,9})@(\d{10,15})$/;
+const VALID_LOOKER_ID_REGEX = /^[1-9]\d{0,9}$/;
 const MAX_GROUPS_TO_PRUNE_PER_WRITE = 10;
 
+function createBadRequestError(message: string): Error & { status: number } {
+  const err = new Error(message) as Error & { status: number };
+  err.status = 400;
+  return err;
+}
+
+export function isValidLookerId(value: unknown): value is string {
+  return typeof value === 'string' && VALID_LOOKER_ID_REGEX.test(value);
+}
+
+/**
+ * Parses a group invites attribute value in strict JSON array format:
+ * `[{"u":"<user_id>","ts":<epoch_ms>}, ...]`.
+ * Rejects legacy formats, malformed entries, future timestamps (`ts > nowMs`),
+ * and expired invites (`nowMs > ts + expirationMs`).
+ */
 export function parseGroupInvites(
   rawValue: unknown,
   nowMs: number,
@@ -26,24 +42,46 @@ export function parseGroupInvites(
     return { active: [], expiredCount: 0 };
   }
 
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(str);
+  } catch {
+    return { active: [], expiredCount: 1 };
+  }
+
+  if (!Array.isArray(parsed)) {
+    return { active: [], expiredCount: 1 };
+  }
+
   const byUserId = new Map<string, ParsedGroupInvite>();
   let expiredCount = 0;
 
-  for (const part of str.split(',')) {
-    const token = part.trim();
-    if (!token) continue;
-    const match = INVITE_ENTRY_REGEX.exec(token);
-    if (!match) {
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
       expiredCount++;
       continue;
     }
-    const userId = match[1];
-    const invitedAtMs = Number(match[2]);
+    const record = entry as Record<string, unknown>;
+    const userId = record.u;
+    const invitedAtMs = record.ts;
+
+    if (
+      !isValidLookerId(userId) ||
+      typeof invitedAtMs !== 'number' ||
+      !Number.isSafeInteger(invitedAtMs) ||
+      invitedAtMs <= 0
+    ) {
+      expiredCount++;
+      continue;
+    }
+
+    // Reject future timestamps (prevents forged non-expiring invites) and expired invites
     const expiresAtMs = invitedAtMs + expirationMs;
-    if (!Number.isFinite(invitedAtMs) || nowMs > expiresAtMs) {
+    if (invitedAtMs > nowMs || !Number.isFinite(expiresAtMs) || nowMs > expiresAtMs) {
       expiredCount++;
       continue;
     }
+
     const existing = byUserId.get(userId);
     if (!existing || invitedAtMs > existing.invitedAtMs) {
       byUserId.set(userId, { userId, invitedAtMs, expiresAtMs });
@@ -53,8 +91,42 @@ export function parseGroupInvites(
   return { active: Array.from(byUserId.values()), expiredCount };
 }
 
+/**
+ * Serializes group invites into strict JSON array format:
+ * `[{"u":"<user_id>","ts":<epoch_ms>}, ...]` (or `""` when empty).
+ */
 export function serializeGroupInvites(invites: ParsedGroupInvite[]): string {
-  return invites.map((inv) => `u:${inv.userId}@${inv.invitedAtMs}`).join(',');
+  const byUserId = new Map<string, number>();
+
+  for (const inv of invites || []) {
+    const userId = typeof inv?.userId === 'string' ? inv.userId.trim() : '';
+    const invitedAtMs = inv?.invitedAtMs;
+    if (!isValidLookerId(userId)) {
+      throw createBadRequestError(
+        `Invalid invite user ID "${String(inv?.userId ?? '')}": must be a positive numeric Looker user ID.`
+      );
+    }
+    if (
+      typeof invitedAtMs !== 'number' ||
+      !Number.isSafeInteger(invitedAtMs) ||
+      invitedAtMs <= 0
+    ) {
+      throw createBadRequestError(
+        `Invalid invite timestamp "${String(invitedAtMs)}": must be a positive integer epoch in milliseconds.`
+      );
+    }
+    const existing = byUserId.get(userId);
+    if (existing === undefined || invitedAtMs > existing) {
+      byUserId.set(userId, invitedAtMs);
+    }
+  }
+
+  if (byUserId.size === 0) {
+    return '';
+  }
+
+  const payload = Array.from(byUserId.entries()).map(([u, ts]) => ({ u, ts }));
+  return JSON.stringify(payload);
 }
 
 export async function findInviteAttribute(sdk: any, attrName: string): Promise<any | null> {

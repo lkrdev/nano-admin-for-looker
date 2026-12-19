@@ -513,6 +513,16 @@ function unionByRecordKey(primaryFirst: any[], secondary: any[]): any[] {
   return merged;
 }
 
+const MAX_SEARCH_LIMIT = 100;
+const MAX_SEARCH_OFFSET = 10000;
+const MAX_SEARCH_QUERY_LENGTH = 256;
+
+function createBadRequestError(message: string): Error & { status: number } {
+  const err = new Error(message) as Error & { status: number };
+  err.status = 400;
+  return err;
+}
+
 async function executeSearchOperation(
   sdk: any,
   sdkMethod: Function,
@@ -522,26 +532,61 @@ async function executeSearchOperation(
   limitation: UserIdLimitationResult,
   invokingUserId: string,
   payload: any
-): Promise<{ items: any[]; limit: number; offset: number; has_more: boolean }> {
+): Promise<{
+  items: any[];
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  scope_filtered: boolean;
+}> {
   const searchConfig = meta.searchConfig;
   if (!searchConfig) {
     throw new Error(`Operation "search" is not supported by Looker for target type "${target}"`);
   }
 
   const configuredLimit = Math.min(
-    100,
+    MAX_SEARCH_LIMIT,
     Math.max(1, Number(opConfig.limit) > 0 ? Math.floor(Number(opConfig.limit)) : 25)
   );
-  const requestedLimit = Number(payload?.limit);
-  const effectiveLimit =
-    Number.isFinite(requestedLimit) && requestedLimit > 0
-      ? Math.min(configuredLimit, Math.floor(requestedLimit))
-      : configuredLimit;
-  const requestedOffset = Number(payload?.offset);
-  const offset =
-    Number.isFinite(requestedOffset) && requestedOffset >= 0 ? Math.floor(requestedOffset) : 0;
 
-  const query = String(payload?.query || '').trim();
+  let effectiveLimit = configuredLimit;
+  if (payload?.limit !== undefined && payload?.limit !== null) {
+    if (
+      typeof payload.limit !== 'number' ||
+      !Number.isInteger(payload.limit) ||
+      payload.limit < 1 ||
+      payload.limit > configuredLimit
+    ) {
+      throw createBadRequestError(
+        `Invalid "limit": must be an integer between 1 and ${configuredLimit}.`
+      );
+    }
+    effectiveLimit = payload.limit;
+  }
+
+  let offset = 0;
+  if (payload?.offset !== undefined && payload?.offset !== null) {
+    if (
+      typeof payload.offset !== 'number' ||
+      !Number.isInteger(payload.offset) ||
+      payload.offset < 0 ||
+      payload.offset > MAX_SEARCH_OFFSET
+    ) {
+      throw createBadRequestError(
+        `Invalid "offset": must be an integer between 0 and ${MAX_SEARCH_OFFSET}.`
+      );
+    }
+    offset = payload.offset;
+  }
+
+  if (payload?.query !== undefined && payload?.query !== null) {
+    if (typeof payload.query !== 'string' || payload.query.length > MAX_SEARCH_QUERY_LENGTH) {
+      throw createBadRequestError(
+        `Invalid "query": must be a string of at most ${MAX_SEARCH_QUERY_LENGTH} characters.`
+      );
+    }
+  }
+  const query = (payload?.query || '').trim();
   const { fields, injectedOwnerField } = resolveReadFieldsWithOwnerGuard(
     opConfig.fields,
     limitation.active,
@@ -560,6 +605,7 @@ async function executeSearchOperation(
     limitation.active &&
     limitation.mode === 'self' &&
     Boolean(searchConfig.supportsUserIdFilter);
+  const scopeFiltered = limitation.active && !restrictToSelfServerSide;
 
   if (searchConfig.allUsersParam && !restrictToSelfServerSide) {
     searchParams.all_users = true;
@@ -610,25 +656,25 @@ async function executeSearchOperation(
   const [rawResult, rawSlugResult] = await Promise.all([primaryPromise, slugPromise]);
   const rawItems = Array.isArray(rawResult) ? rawResult : [];
   const rawSlugItems = Array.isArray(rawSlugResult) ? rawSlugResult : [];
-  let hasMore = rawItems.length > effectiveLimit;
-  let items = hasMore ? rawItems.slice(0, effectiveLimit) : rawItems;
 
-  if (rawSlugItems.length > 0) {
-    const merged = unionByRecordKey(rawSlugItems, items);
-    if (merged.length > effectiveLimit) {
-      hasMore = true;
-      items = merged.slice(0, effectiveLimit);
-    } else {
-      items = merged;
+  // Filter by user_id_limitation BEFORE unioning, slicing, and computing has_more
+  // so out-of-scope records can never influence has_more (preventing an existence/substring oracle).
+  const filterByScope = (list: any[]): any[] => {
+    if (!limitation.active || !meta.userIdParamName) {
+      return list;
     }
-  }
-
-  if (limitation.active && meta.userIdParamName) {
-    items = items.filter(item => {
+    return list.filter(item => {
       const ownerId = extractOwnerUserId(item, meta);
       return ownerId !== '' && limitation.userIds.includes(ownerId);
     });
-  }
+  };
+
+  const scopedPrimary = filterByScope(rawItems);
+  const scopedSlug = filterByScope(rawSlugItems);
+  const merged =
+    scopedSlug.length > 0 ? unionByRecordKey(scopedSlug, scopedPrimary) : scopedPrimary;
+  const hasMore = merged.length > effectiveLimit;
+  let items = hasMore ? merged.slice(0, effectiveLimit) : merged;
 
   if (injectedOwnerField && meta.userIdParamName) {
     items = items.map(item => stripInjectedOwnerField(item, meta.userIdParamName!));
@@ -638,7 +684,8 @@ async function executeSearchOperation(
     items,
     limit: effectiveLimit,
     offset,
-    has_more: hasMore
+    has_more: hasMore,
+    scope_filtered: scopeFiltered
   };
 }
 

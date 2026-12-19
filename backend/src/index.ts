@@ -150,7 +150,7 @@ ff.http('nanoAdminBackend', (req: ff.Request, res: ff.Response) => {
       return;
     }
 
-    if (status !== 'valid' && authMode === 'oauth') {
+    if (status !== 'valid' && authMode !== 'server_proxy') {
       console.warn(`[DEBUG] OAuth authentication failed for user "${userId}" on "${formatHostForLog(trustedInstanceHost)}" (Status: ${status}). Returning 401 oauth_required.`);
       res.status(401).json({
         error: 'oauth_required',
@@ -207,6 +207,14 @@ ff.http('nanoAdminBackend', (req: ff.Request, res: ff.Response) => {
       return;
     }
 
+    if (!userId) {
+      res.status(401).json({
+        error: 'unauthorized',
+        message: 'Missing authenticated user context.'
+      });
+      return;
+    }
+
     // Status is 'valid': If this was a newly provisioned challenge (<=10s old), refund the global/IP slot
     if (authMode !== 'oauth' && tokenAgeMs !== undefined && tokenAgeMs <= 10_000) {
       releaseChallengeRefreshSlot(challengeToken || String(req.headers['authorization'] || ''), req.ip);
@@ -249,7 +257,12 @@ ff.http('nanoAdminBackend', (req: ff.Request, res: ff.Response) => {
       const statusCode = error.status || 500;
       const errMsg = error.message || String(error);
       res.status(statusCode).json({
-        error: statusCode === 403 ? 'Forbidden' : 'Internal Server Error',
+        error:
+          statusCode === 400
+            ? 'Bad Request'
+            : statusCode === 403
+              ? 'Forbidden'
+              : 'Internal Server Error',
         details: errMsg
       });
     }
