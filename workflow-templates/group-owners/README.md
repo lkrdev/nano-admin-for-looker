@@ -28,7 +28,7 @@ Defines which Looker Groups an invoking user owns and can manage.
   - Displays all owned groups in an expandable hierarchy table showing member counts, owner counts, assigned Looker roles, and pending invite counts.
   - Opens a per-group detail modal with tabs for **Members**, **Owners**, and **Subgroups**.
 - **Rules & Safeguards**
-  - **Canonical specifier format**: Group attribute values use comma-separated specifiers `u:<user_id>,g:<group_id>` (e.g., `u:1,g:10`), where `u:<id>` grants ownership to a specific user and `g:<id>` grants ownership to all members of that group.
+  - **Canonical JSON specifier format**: Group attribute values use a JSON array of owner objects `[{"u":"<user_id>"},{"g":"<group_id>"}]` (e.g., `[{"u":"1"},{"g":"10"}]`), where `{"u":"<id>"}` grants ownership to a specific user and `{"g":"<id>"}` grants ownership to all members of that group.
   - **Manageability enforcement**: Every group inspection and mutation verifies that the target group is directly owned by the invoking user (or is a descendant subgroup when `include_subgroups: true`).
 
 ---
@@ -86,14 +86,14 @@ Requires explicit consent from invitees before adding them to a group (enabled b
   - **Owner view**: Lists active pending invites with expiration timestamps and a **Cancel** action; displays a shareable invite link (`#/<workflowId>/invites`) when an invite is sent.
   - **Invitee view (`Pending Invites`)**: Allows any authorized user to view their active invites—including the group's Looker roles and any workflows that use the group as a Scope Group—and **Accept** or **Decline** each invite.
 - **Rules & Safeguards**
-  - **Storage format & expiration**: Pending invites are stored as `u:<user_id>@<epoch_ms>` entries and automatically pruned when expired.
+  - **Storage format & expiration**: Pending invites are stored as a JSON array of `{"u":"<user_id>","ts":<epoch_ms>}` entries; future-dated, malformed, and expired entries are rejected and automatically pruned.
   - **Self-service boundaries**: Users can only view, accept, or decline invites addressed to their own Looker user ID; expired or missing invites are rejected.
 
 ---
 
 ### 5. Co-Owner Management (`memberships.allow_edit_owners`)
 
-Adds or removes user (`u:<id>`) and group (`g:<id>`) owners on an owned group.
+Adds or removes user (`{"u":"<id>"}`) and group (`{"g":"<id>"}`) owners on an owned group.
 
 - **Parameters**
   - `memberships.allow_edit_owners` *(default: `true`)* — Add or remove owners on owned groups.

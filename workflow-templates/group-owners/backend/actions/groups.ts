@@ -11,6 +11,7 @@ import {
 import {
   ensureInviteAttribute,
   findInviteAttribute,
+  isValidLookerId,
   parseGroupInvites,
   pruneExpiredInvitesBounded,
   resolveScopeGroupUsageByGroupId,
@@ -751,7 +752,16 @@ function assertUserAllowedByLimitation(
 ): void {
   const cleanId = String(targetUserId || '').trim();
   if (!cleanId) {
-    throw new Error('user_id is required.');
+    const err = new Error('user_id is required.') as Error & { status: number };
+    err.status = 400;
+    throw err;
+  }
+  if (!isValidLookerId(cleanId)) {
+    const err = new Error(
+      `Invalid user_id "${cleanId}": must be a positive numeric Looker user ID.`
+    ) as Error & { status: number };
+    err.status = 400;
+    throw err;
   }
   if (ownedContext.limitation.active && !ownedContext.limitation.userIds.includes(cleanId)) {
     throw new Error(

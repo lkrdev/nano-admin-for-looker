@@ -5,11 +5,15 @@ import {
   parseGroupOwnerSpecifiers,
   formatGroupOwnerSpecifiers
 } from '../../../../group_ownership';
+import {
+  parseGroupInvites,
+  serializeGroupInvites
+} from '../invites';
 
 function buildMockLookerSdk(overrides: Record<string, any> = {}) {
   const groupOwnerValues = new Map<string, string>([
-    ['20', 'u:100,g:10'],
-    ['30', 'u:999']
+    ['20', JSON.stringify([{ u: '100' }, { g: '10' }])],
+    ['30', JSON.stringify([{ u: '999' }])]
   ]);
 
   const groupUsers = new Map<string, string[]>([
@@ -241,13 +245,29 @@ function makeContext(sdk: any, parameters: any = {}, userId: string = '100') {
   };
 }
 
-test('group_ownership: strictly parses and formats canonical u:<id>,g:<id> specifiers', () => {
-  const parsed = parseGroupOwnerSpecifiers(' u:10, g:20 , u:10 , user:99, 42, invalid, g:30 ');
+test('group_ownership: strictly parses and formats JSON [{"u":...},{"g":...}] specifiers with no legacy fallback', () => {
+  const parsed = parseGroupOwnerSpecifiers(
+    JSON.stringify([
+      { u: '10' },
+      { g: '20' },
+      { u: '10' },
+      { u: '10', g: '20' },
+      { user: '99' },
+      { u: 'abc' },
+      { g: '0' },
+      'u:42',
+      null,
+      { g: '30' }
+    ])
+  );
   assert.deepEqual(parsed, [
     { type: 'user', id: '10' },
     { type: 'group', id: '20' },
     { type: 'group', id: '30' }
   ]);
+
+  // Legacy comma-delimited format is rejected (no backward-compatibility fallback)
+  assert.deepEqual(parseGroupOwnerSpecifiers('u:10,g:20'), []);
 
   const formatted = formatGroupOwnerSpecifiers([
     { type: 'user', id: '10' },
@@ -256,7 +276,11 @@ test('group_ownership: strictly parses and formats canonical u:<id>,g:<id> speci
     { type: 'group', id: '20' },
     { type: 'group', id: '30' }
   ]);
-  assert.equal(formatted, 'u:10,u:5,g:20,g:30');
+  assert.equal(
+    formatted,
+    JSON.stringify([{ u: '10' }, { u: '5' }, { g: '20' }, { g: '30' }])
+  );
+  assert.equal(formatGroupOwnerSpecifiers([]), '');
 
   assert.throws(
     () => formatGroupOwnerSpecifiers([{ type: 'user', id: '123,u:999' }]),
@@ -266,6 +290,72 @@ test('group_ownership: strictly parses and formats canonical u:<id>,g:<id> speci
     () => formatGroupOwnerSpecifiers([{ type: 'group', id: '123:456' }]),
     /Invalid owner ID/i
   );
+});
+
+test('group-owners invites: strictly parses/serializes JSON [{"u":...,"ts":...}] and blocks delimiter/future-timestamp injection', () => {
+  const nowMs = 1_766_099_000_000;
+  const expirationMs = 24 * 60 * 60 * 1000;
+
+  // 1. Valid round-trip
+  const serialized = serializeGroupInvites([
+    { userId: '42', invitedAtMs: nowMs - 1000, expiresAtMs: nowMs - 1000 + expirationMs }
+  ]);
+  assert.equal(serialized, JSON.stringify([{ u: '42', ts: nowMs - 1000 }]));
+  assert.equal(serializeGroupInvites([]), '');
+
+  const parsed = parseGroupInvites(serialized, nowMs, expirationMs);
+  assert.equal(parsed.expiredCount, 0);
+  assert.equal(parsed.active.length, 1);
+  assert.equal(parsed.active[0].userId, '42');
+  assert.equal(parsed.active[0].invitedAtMs, nowMs - 1000);
+
+  // 2. Rejects delimiter injection, non-numeric IDs, and invalid timestamps on serialize
+  assert.throws(
+    () =>
+      serializeGroupInvites([
+        { userId: '42@999999999999999,x', invitedAtMs: nowMs, expiresAtMs: nowMs + expirationMs }
+      ]),
+    (err: any) => err?.status === 400 && /Invalid invite user ID/i.test(err?.message)
+  );
+  assert.throws(
+    () =>
+      serializeGroupInvites([
+        { userId: '0', invitedAtMs: nowMs, expiresAtMs: nowMs + expirationMs }
+      ]),
+    (err: any) => err?.status === 400 && /Invalid invite user ID/i.test(err?.message)
+  );
+  assert.throws(
+    () =>
+      serializeGroupInvites([
+        { userId: '42', invitedAtMs: -5, expiresAtMs: nowMs }
+      ]),
+    (err: any) => err?.status === 400 && /Invalid invite timestamp/i.test(err?.message)
+  );
+  assert.throws(
+    () =>
+      serializeGroupInvites([
+        { userId: '42', invitedAtMs: 1.5, expiresAtMs: nowMs }
+      ]),
+    (err: any) => err?.status === 400 && /Invalid invite timestamp/i.test(err?.message)
+  );
+
+  // 3. Rejects legacy comma/@ format and future timestamps on parse
+  const legacyParsed = parseGroupInvites(`u:42@${nowMs - 1000}`, nowMs, expirationMs);
+  assert.deepEqual(legacyParsed.active, []);
+  assert.equal(legacyParsed.expiredCount, 1);
+
+  const futureParsed = parseGroupInvites(
+    JSON.stringify([
+      { u: '42', ts: nowMs + 60_000 },
+      { u: '43', ts: 999_999_999_999_999 },
+      { u: '44', ts: nowMs - 5000 }
+    ]),
+    nowMs,
+    expirationMs
+  );
+  assert.equal(futureParsed.active.length, 1);
+  assert.equal(futureParsed.active[0].userId, '44');
+  assert.equal(futureParsed.expiredCount, 2);
 });
 
 test('group-owners: list_owned_groups resolves direct and inherited subgroup ownership', async () => {
@@ -343,7 +433,7 @@ test('group-owners: update_group_owner adds/removes owners and blocks privileged
     owner_id: '300',
     operation: 'add'
   });
-  assert.equal(addOwnerRes.raw_value, 'u:100,g:10,u:300');
+  assert.equal(addOwnerRes.raw_value, JSON.stringify([{ u: '100' }, { g: '10' }, { u: '300' }]));
 
   // 2. Adding Super Admin ('1') as owner is rejected by exclude_privileged
   await assert.rejects(
@@ -364,7 +454,7 @@ test('group-owners: update_group_owner adds/removes owners and blocks privileged
     owner_id: '300',
     operation: 'remove'
   });
-  assert.equal(remOwnerRes.raw_value, 'u:100,g:10');
+  assert.equal(remOwnerRes.raw_value, JSON.stringify([{ u: '100' }, { g: '10' }]));
 
   // 4. Adding/removing group owners under exclude_privileged is unsupported
   await assert.rejects(
@@ -410,7 +500,7 @@ test('group-owners: update_group_owner adds/removes owners and blocks privileged
     owner_id: '40',
     operation: 'add'
   });
-  assert.equal(addScopedGroupOwnerRes.raw_value, 'u:100,g:10,g:40');
+  assert.equal(addScopedGroupOwnerRes.raw_value, JSON.stringify([{ u: '100' }, { g: '10' }, { g: '40' }]));
 
   const scopedNoSubgroupsCtx = makeContext(
     sdk,
@@ -511,9 +601,9 @@ test('group-owners: child subgroup mutations enforce hierarchy cycle detection a
         return [{ group_id: '10', value: 'yes' }];
       }
       return [
-        { group_id: '20', value: 'u:100,g:10' },
-        { group_id: '30', value: 'u:999' },
-        { group_id: '40', value: 'u:100' }
+        { group_id: '20', value: JSON.stringify([{ u: '100' }, { g: '10' }]) },
+        { group_id: '30', value: JSON.stringify([{ u: '999' }]) },
+        { group_id: '40', value: JSON.stringify([{ u: '100' }]) }
       ];
     }
   });
@@ -596,7 +686,7 @@ test('group-owners: invitee_approval direct flow auto-creates attribute, prunes 
   const expiredTs = now - 200 * 60 * 60 * 1000; // 200 hours ago (> 168h default)
   // Seed 12 groups with expired invites to verify max 10 are pruned per write
   for (let i = 1; i <= 12; i++) {
-    inviteValues.set(`expired_${i}`, `u:300@${expiredTs}`);
+    inviteValues.set(`expired_${i}`, JSON.stringify([{ u: '300', ts: expiredTs }]));
   }
 
   let createdAttrCount = 0;
@@ -622,7 +712,7 @@ test('group-owners: invitee_approval direct flow auto-creates attribute, prunes 
     },
     all_user_attribute_group_values: async (attrId: string) => {
       if (attrId === 'attr_owners') {
-        return [{ group_id: '20', value: 'u:100,g:10' }];
+        return [{ group_id: '20', value: JSON.stringify([{ u: '100' }, { g: '10' }]) }];
       }
       if (attrId === 'attr_scope') {
         return [{ group_id: '10', value: 'yes' }];
@@ -705,6 +795,17 @@ test('group-owners: invitee_approval direct flow auto-creates attribute, prunes 
   const autoRes = await handler(autoCtx, 'add_user_to_group', { group_id: '20', user_id: '300' });
   assert.equal(autoRes.pending_invite, false);
   assert.equal(addedMembers.length, 2);
+
+  // End-to-end: forged delimiter user_id under mode: 'none' is rejected with 400 before writing
+  const noneCtx = makeContext(sdk, { user_id_limitation: { mode: 'none' } }, '100');
+  await assert.rejects(
+    async () =>
+      await handler(noneCtx, 'add_user_to_group', {
+        group_id: '20',
+        user_id: '42@999999999999999,x'
+      }),
+    (err: any) => err?.status === 400 && /Invalid user_id/i.test(err?.message)
+  );
 });
 
 

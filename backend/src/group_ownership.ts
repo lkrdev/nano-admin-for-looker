@@ -1,7 +1,7 @@
 import { getUserGroups } from './auth_utils';
 
 export const DEFAULT_GROUP_OWNERS_ATTRIBUTE = 'nano_admin_group_owners';
-const VALID_OWNER_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
+const VALID_OWNER_ID_REGEX = /^[1-9]\d{0,9}$/;
 
 export interface GroupOwnerSpecifier {
   type: 'user' | 'group';
@@ -38,29 +38,54 @@ export interface OwnedGroupNode {
 }
 
 /**
- * Parses a group ownership attribute value in strict canonical format:
- * comma-separated tokens of 'u:<user_id>' and 'g:<group_id>'.
+ * Parses a group ownership attribute value in strict JSON array format:
+ * `[{"u":"<user_id>"},{"g":"<group_id>"}]`.
+ * Malformed JSON, non-array values, and invalid/ambiguous entries are ignored.
  */
 export function parseGroupOwnerSpecifiers(rawValue: string): GroupOwnerSpecifier[] {
   if (!rawValue || typeof rawValue !== 'string') {
     return [];
   }
 
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    return [];
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+
   const seen = new Set<string>();
   const result: GroupOwnerSpecifier[] = [];
 
-  for (const part of rawValue.split(',')) {
-    const token = part.trim();
-    if (!token) continue;
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      continue;
+    }
+    const record = entry as Record<string, unknown>;
+    const hasU = record.u !== undefined;
+    const hasG = record.g !== undefined;
+    if (hasU === hasG) {
+      // Must specify exclusively either `u` or `g`
+      continue;
+    }
 
-    if (token.startsWith('u:')) {
-      const uid = token.slice(2).trim();
+    if (hasU) {
+      const uid = typeof record.u === 'string' ? record.u.trim() : '';
       if (uid && VALID_OWNER_ID_REGEX.test(uid) && !seen.has(`u:${uid}`)) {
         seen.add(`u:${uid}`);
         result.push({ type: 'user', id: uid });
       }
-    } else if (token.startsWith('g:')) {
-      const gid = token.slice(2).trim();
+    } else {
+      const gid = typeof record.g === 'string' ? record.g.trim() : '';
       if (gid && VALID_OWNER_ID_REGEX.test(gid) && !seen.has(`g:${gid}`)) {
         seen.add(`g:${gid}`);
         result.push({ type: 'group', id: gid });
@@ -72,27 +97,43 @@ export function parseGroupOwnerSpecifiers(rawValue: string): GroupOwnerSpecifier
 }
 
 /**
- * Formats an array of GroupOwnerSpecifiers into strict canonical 'u:<id>,g:<id>' string.
+ * Formats an array of GroupOwnerSpecifiers into strict JSON array format:
+ * `[{"u":"<user_id>"},{"g":"<group_id>"}]` (or `""` when empty).
  */
 export function formatGroupOwnerSpecifiers(specifiers: GroupOwnerSpecifier[]): string {
   const seen = new Set<string>();
-  const tokens: string[] = [];
+  const entries: Array<{ u: string } | { g: string }> = [];
 
   for (const spec of specifiers || []) {
+    if (spec?.type !== 'user' && spec?.type !== 'group') {
+      const err = new Error(
+        `Invalid owner type "${String((spec as any)?.type)}" in group owner specifier.`
+      ) as Error & { status: number };
+      err.status = 400;
+      throw err;
+    }
     const cleanId = String(spec.id || '').trim();
     if (!cleanId) continue;
     if (!VALID_OWNER_ID_REGEX.test(cleanId)) {
-      throw new Error(`Invalid owner ID "${cleanId}" in group owner specifier.`);
+      const err = new Error(
+        `Invalid owner ID "${cleanId}" in group owner specifier.`
+      ) as Error & { status: number };
+      err.status = 400;
+      throw err;
     }
     const prefix = spec.type === 'group' ? 'g' : 'u';
     const key = `${prefix}:${cleanId}`;
     if (!seen.has(key)) {
       seen.add(key);
-      tokens.push(key);
+      entries.push(spec.type === 'group' ? { g: cleanId } : { u: cleanId });
     }
   }
 
-  return tokens.join(',');
+  if (entries.length === 0) {
+    return '';
+  }
+
+  return JSON.stringify(entries);
 }
 
 /**

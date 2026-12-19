@@ -515,7 +515,7 @@ test('workflow-groups-manager audit_warnings — detects group-owners overlap wi
             group_id: '10',
             attribute_id: 'attr_owners',
             attribute_name: 'nano_admin_group_owners',
-            raw_value: 'u:100,g:5',
+            raw_value: JSON.stringify([{ u: '100' }, { g: '5' }]),
             specifiers: [
               { type: 'user' as const, id: '100' },
               { type: 'group' as const, id: '5' }
@@ -553,7 +553,7 @@ test('workflow-groups-manager audit_warnings — detects group-owners overlap wi
 });
 
 test('workflow-groups-manager handler — supports dev index_content override, inspect_group, and update_group_owners', async () => {
-  const ownerValues = new Map<string, string>([['10', 'u:100']]);
+  const ownerValues = new Map<string, string>([['10', JSON.stringify([{ u: '100' }])]]);
   const mockSdk: any = {
     ok: async (val: any) => await val,
     all_groups: async () => [
@@ -641,7 +641,7 @@ test('workflow-groups-manager handler — supports dev index_content override, i
     owner_id: '20',
     operation: 'add'
   });
-  assert.equal(updateOwnersRes.raw_value, 'u:100,g:20');
+  assert.equal(updateOwnersRes.raw_value, JSON.stringify([{ u: '100' }, { g: '20' }]));
 });
 
 test('workflow-groups-manager handler — enforces index.md allowlist and internal blocklist on attribute mutations', async () => {
