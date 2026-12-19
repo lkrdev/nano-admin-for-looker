@@ -150,7 +150,7 @@ ff.http('nanoAdminBackend', (req: ff.Request, res: ff.Response) => {
       return;
     }
 
-    if (status !== 'valid' && authMode === 'oauth') {
+    if (status !== 'valid' && authMode !== 'server_proxy') {
       console.warn(`[DEBUG] OAuth authentication failed for user "${userId}" on "${formatHostForLog(trustedInstanceHost)}" (Status: ${status}). Returning 401 oauth_required.`);
       res.status(401).json({
         error: 'oauth_required',
@@ -204,6 +204,14 @@ ff.http('nanoAdminBackend', (req: ff.Request, res: ff.Response) => {
         console.error(`Failed to refresh challenge for user ${userId} on ${formatHostForLog(trustedInstanceHost)}:`, err);
         res.status(500).json({ error: 'Internal Server Error', details: 'Could not generate authentication challenge' });
       }
+      return;
+    }
+
+    if (!userId) {
+      res.status(401).json({
+        error: 'unauthorized',
+        message: 'Missing authenticated user context.'
+      });
       return;
     }
 

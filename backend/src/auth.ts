@@ -14,8 +14,8 @@ const CANONICAL_LOOKER_USER_ID_REGEX = /^[1-9]\d{0,9}$/;
 
 export interface AuthenticationResult {
   trustedInstanceHost: string;
-  trustedUserId: string;
-  userId: string; // Alias for backward compatibility
+  trustedUserId: string | null;
+  userId: string | null; // Alias for backward compatibility
   status: ChallengeVerificationResult | 'forbidden';
   tokenAgeMs?: number;
   authMode?: InstanceAuthMode;
@@ -54,31 +54,47 @@ export function authenticateRequest(req: ff.Request): AuthenticationResult {
   const rawHost = String(rawInstanceHostHeader || '').trim();
   const sanitizedHost = sanitizeLookerHost(rawHost);
   const configuredMode = resolveInstanceAuthMode(sanitizedHost);
-  const effectiveMode: InstanceAuthMode = authHeader?.startsWith('Bearer ') ? 'oauth' : configuredMode;
 
   // Validate host against LOOKER_ALLOWED_INSTANCES allowlist
   if (!isHostAllowed(sanitizedHost, process.env.LOOKER_ALLOWED_INSTANCES)) {
     console.warn(`[DEBUG] authenticateRequest: Request rejected. Host "${formatHostForLog(sanitizedHost)}" is not in LOOKER_ALLOWED_INSTANCES.`);
-    return { trustedInstanceHost: sanitizedHost, trustedUserId: '', userId: '', status: 'forbidden', authMode: effectiveMode };
+    return { trustedInstanceHost: sanitizedHost, trustedUserId: null, userId: null, status: 'forbidden', authMode: configuredMode };
+  }
+
+  // Strictly enforce configured OAuth-only instance policy: never allow server_proxy challenge
+  // authentication or challenge provisioning on an instance configured for OAuth.
+  if (configuredMode === 'oauth') {
+    console.warn(`[DEBUG] authenticateRequest: Rejecting non-OAuth request on OAuth-configured host "${formatHostForLog(sanitizedHost)}".`);
+    return {
+      trustedInstanceHost: sanitizedHost,
+      trustedUserId: null,
+      userId: null,
+      status: authHeader ? 'invalid' : 'missing',
+      authMode: 'oauth'
+    };
   }
 
   if (!authHeader || !lookerUserIdHeader) {
     console.log('[DEBUG] authenticateRequest: Missing Authorization or X-Looker-User-ID header');
-    return { trustedInstanceHost: sanitizedHost, trustedUserId: '', userId: '', status: 'missing', authMode: effectiveMode };
+    return { trustedInstanceHost: sanitizedHost, trustedUserId: null, userId: null, status: 'missing', authMode: 'server_proxy' };
   }
 
   const userId = String(lookerUserIdHeader).trim();
   if (!CANONICAL_LOOKER_USER_ID_REGEX.test(userId)) {
     console.log('[DEBUG] authenticateRequest: X-Looker-User-ID must be a canonical numeric ID (max 10 digits)');
-    return { trustedInstanceHost: sanitizedHost, trustedUserId: '', userId: '', status: 'invalid', authMode: effectiveMode };
+    return { trustedInstanceHost: sanitizedHost, trustedUserId: null, userId: null, status: 'invalid', authMode: 'server_proxy' };
   }
 
-  if (!authHeader.startsWith('looker-attribute-challenge ')) {
+  const isChallengeScheme =
+    authHeader === 'looker-attribute-challenge' ||
+    authHeader.startsWith('looker-attribute-challenge ');
+  if (!isChallengeScheme) {
     console.log('[DEBUG] authenticateRequest: Authorization header is not formatted with looker-attribute-challenge prefix');
-    return { trustedInstanceHost: sanitizedHost, trustedUserId: userId, userId, status: 'invalid', authMode: effectiveMode };
+    // Return null trustedUserId so non-challenge schemes (e.g. Bearer/Basic) cannot trigger challenge provisioning or burn rate-limit slots.
+    return { trustedInstanceHost: sanitizedHost, trustedUserId: null, userId: null, status: 'invalid', authMode: 'server_proxy' };
   }
 
-  const challenge = authHeader.substring('looker-attribute-challenge '.length).trim();
+  const challenge = authHeader.substring('looker-attribute-challenge'.length).trim();
   console.log(`[DEBUG] authenticateRequest: Parsed challenge for user ${userId} on ${formatHostForLog(sanitizedHost) || 'unknown-host'}. SHA256: ${hashForLog(challenge)}`);
 
   if (!userId || !challenge) {
@@ -102,6 +118,7 @@ export function authenticateRequest(req: ff.Request): AuthenticationResult {
 /**
  * Unified async request authenticator supporting both Looker Server Proxy (user attribute challenge)
  * and Looker OAuth 2.0 (Bearer access token verified against the target Looker instance).
+ * The instance's configured auth mode (LOOKER_INSTANCE_AUTH_MODES) is strictly authoritative.
  */
 export async function authenticateRequestAsync(
   req: ff.Request,
@@ -113,15 +130,26 @@ export async function authenticateRequestAsync(
 
   const rawHost = String(rawInstanceHostHeader || '').trim();
   const sanitizedHost = sanitizeLookerHost(rawHost);
+  const configuredMode = resolveInstanceAuthMode(sanitizedHost);
 
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    if (!isHostAllowed(sanitizedHost, process.env.LOOKER_ALLOWED_INSTANCES)) {
-      console.warn(`[DEBUG] authenticateRequestAsync: OAuth request rejected. Host "${formatHostForLog(sanitizedHost)}" is not in LOOKER_ALLOWED_INSTANCES.`);
+  if (!isHostAllowed(sanitizedHost, process.env.LOOKER_ALLOWED_INSTANCES)) {
+    console.warn(`[DEBUG] authenticateRequestAsync: Request rejected. Host "${formatHostForLog(sanitizedHost)}" is not in LOOKER_ALLOWED_INSTANCES.`);
+    return {
+      trustedInstanceHost: sanitizedHost,
+      trustedUserId: null,
+      userId: null,
+      status: 'forbidden',
+      authMode: configuredMode
+    };
+  }
+
+  if (configuredMode === 'oauth') {
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
       return {
         trustedInstanceHost: sanitizedHost,
-        trustedUserId: '',
-        userId: '',
-        status: 'forbidden',
+        trustedUserId: null,
+        userId: null,
+        status: authHeader ? 'invalid' : 'missing',
         authMode: 'oauth'
       };
     }
@@ -130,8 +158,8 @@ export async function authenticateRequestAsync(
     if (claimedUserId && !CANONICAL_LOOKER_USER_ID_REGEX.test(claimedUserId)) {
       return {
         trustedInstanceHost: sanitizedHost,
-        trustedUserId: '',
-        userId: '',
+        trustedUserId: null,
+        userId: null,
         status: 'invalid',
         authMode: 'oauth'
       };
@@ -141,8 +169,8 @@ export async function authenticateRequestAsync(
     if (!accessToken) {
       return {
         trustedInstanceHost: sanitizedHost,
-        trustedUserId: claimedUserId,
-        userId: claimedUserId,
+        trustedUserId: null,
+        userId: null,
         status: 'missing',
         authMode: 'oauth'
       };
@@ -155,10 +183,13 @@ export async function authenticateRequestAsync(
       fetchUserFn
     );
 
+    const verifiedUserId =
+      verification.status === 'valid' && verification.userId ? verification.userId : null;
+
     return {
       trustedInstanceHost: sanitizedHost,
-      trustedUserId: verification.userId,
-      userId: verification.userId,
+      trustedUserId: verifiedUserId,
+      userId: verifiedUserId,
       status: verification.status,
       authMode: 'oauth'
     };

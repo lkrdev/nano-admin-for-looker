@@ -841,7 +841,7 @@ test('checkRateLimit & authenticateRequest — reject >10 char X-Looker-User-ID 
         }
       } as any);
       assert.equal(badIdRes.status, 'invalid');
-      assert.equal(badIdRes.trustedUserId, '');
+      assert.equal(badIdRes.trustedUserId, null);
     }
 
     // 2. Per-IP limit (10 / 5min) blocks rotating X-Looker-User-ID from same IP,
