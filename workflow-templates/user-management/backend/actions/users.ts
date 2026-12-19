@@ -460,15 +460,20 @@ function formatUserSummary(
   };
 }
 
-const BASIC_EMAIL_REGEX = /^[^\s@%,^]+@[^\s@%,^]+\.[^\s@%,^]+$/;
+const MAX_EMAIL_LENGTH = 254;
+const BASIC_EMAIL_REGEX = /^[^\s@%,^]+@(?:[^\s@%,^.]+\.)+[^\s@%,^.]+$/;
 
-async function validateTargetEmailForAdmin(
+function isValidEmailAddress(email: string): boolean {
+  return email.length > 0 && email.length <= MAX_EMAIL_LENGTH && BASIC_EMAIL_REGEX.test(email);
+}
+
+export async function validateTargetEmailForAdmin(
   sdk: any,
   adminUserId: string,
   email: string,
   excludeUserId?: string
 ): Promise<void> {
-  if (!BASIC_EMAIL_REGEX.test(email)) {
+  if (!isValidEmailAddress(email)) {
     throw new Error('400 Bad Request: A valid email address is required.');
   }
   await assertEmailDomainMatchesAdmin(sdk, adminUserId, email);
@@ -501,7 +506,7 @@ async function assertUserDoesNotExist(
     return;
   }
 
-  if (!BASIC_EMAIL_REGEX.test(email)) {
+  if (!isValidEmailAddress(email)) {
     throw new Error('400 Bad Request: A valid email address is required.');
   }
 

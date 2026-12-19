@@ -1494,15 +1494,28 @@ test('user-management: update_user_profile enforces email format, admin domain m
 
   const ctx = makeContext(sdk, { profile: { allow_update_email: true } }, '100');
 
-  // 1. Wildcard/invalid email rejected with 400
+  // 1. Wildcard/invalid/ReDoS emails rejected immediately with 400
+  const startMs = Date.now();
   await assert.rejects(
     async () =>
       await handler(ctx, 'update_user_profile', {
         user_id: '200',
-        email: 'b%b@example.com'
+        email: `a@${'.'.repeat(80_000)}@`
       }),
     /400 Bad Request: A valid email address is required/
   );
+  assert.ok(Date.now() - startMs < 200, 'ReDoS email input must be rejected in linear time');
+
+  for (const invalidEmail of ['b%b@example.com', 'a@..example.com', 'a@.example.com', 'a@example.com.', `${'a'.repeat(245)}@example.com`]) {
+    await assert.rejects(
+      async () =>
+        await handler(ctx, 'update_user_profile', {
+          user_id: '200',
+          email: invalidEmail
+        }),
+      /400 Bad Request: A valid email address is required/
+    );
+  }
   assert.equal(searchCalls, 0);
 
   // 2. Cross-domain email rejected with 403 before search_users
