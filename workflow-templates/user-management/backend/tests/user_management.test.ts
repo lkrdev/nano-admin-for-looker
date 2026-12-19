@@ -1881,3 +1881,52 @@ test('user-management: resolveManageableGroupHierarchy honors include_subgroups:
     /403 Forbidden/i
   );
 });
+
+test('user-management: filterGroupsByAdminCapabilities fails closed when role or hierarchy lookups fail', async () => {
+  const scopeGroupsParams = {
+    user_id_limitation: { mode: 'scope_groups' },
+    groups: { allow_view: true, allow_edit: true }
+  };
+
+  // 1. all_roles fails -> no groups manageable
+  const sdkRolesFail = buildMockLookerSdk({
+    all_roles: async () => {
+      throw new Error('Looker all_roles transient 500');
+    }
+  });
+  const ctxRolesFail = makeContext(sdkRolesFail, scopeGroupsParams, '100');
+  const resRolesFail = await handler(ctxRolesFail, 'get_user_groups', { user_id: '200' });
+  assert.deepEqual(resRolesFail.manageable_groups, []);
+  await assert.rejects(
+    async () => await handler(ctxRolesFail, 'add_user_to_group', { user_id: '200', group_id: '10' }),
+    /403 Forbidden/i
+  );
+
+  // 2. search_groups_with_hierarchy fails -> no groups manageable
+  const sdkHierarchyFail = buildMockLookerSdk({
+    search_groups_with_hierarchy: async () => {
+      throw new Error('Looker hierarchy lookup failed');
+    }
+  });
+  const ctxHierarchyFail = makeContext(sdkHierarchyFail, scopeGroupsParams, '100');
+  const resHierarchyFail = await handler(ctxHierarchyFail, 'get_user_groups', { user_id: '200' });
+  assert.deepEqual(resHierarchyFail.manageable_groups, []);
+  await assert.rejects(
+    async () => await handler(ctxHierarchyFail, 'add_user_to_group', { user_id: '200', group_id: '10' }),
+    /403 Forbidden/i
+  );
+
+  // 3. role_groups fails for a role -> no groups manageable
+  const sdkRoleGroupsFail = buildMockLookerSdk({
+    role_groups: async () => {
+      throw new Error('Looker role_groups failed');
+    }
+  });
+  const ctxRoleGroupsFail = makeContext(sdkRoleGroupsFail, scopeGroupsParams, '100');
+  const resRoleGroupsFail = await handler(ctxRoleGroupsFail, 'get_user_groups', { user_id: '200' });
+  assert.deepEqual(resRoleGroupsFail.manageable_groups, []);
+  await assert.rejects(
+    async () => await handler(ctxRoleGroupsFail, 'add_user_to_group', { user_id: '200', group_id: '10' }),
+    /403 Forbidden/i
+  );
+});

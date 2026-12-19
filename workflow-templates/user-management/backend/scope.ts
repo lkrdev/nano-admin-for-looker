@@ -152,6 +152,7 @@ export async function resolveManageableGroupHierarchy(
 
   let allGroups: any[] = [];
   let hierarchyItems: any[] = [];
+  let hierarchyLookupFailed = false;
   await Promise.all([
     (async () => {
       try {
@@ -170,7 +171,10 @@ export async function resolveManageableGroupHierarchy(
           );
         } catch {
           hierarchyItems = [];
+          hierarchyLookupFailed = true;
         }
+      } else {
+        hierarchyLookupFailed = true;
       }
     })()
   ]);
@@ -207,7 +211,14 @@ export async function resolveManageableGroupHierarchy(
           : []
       };
     });
-    const filtered = await filterGroupsByAdminCapabilities(sdk, candidates, hierarchyItems, adminUserId, params);
+    const filtered = await filterGroupsByAdminCapabilities(
+      sdk,
+      candidates,
+      hierarchyItems,
+      hierarchyLookupFailed,
+      adminUserId,
+      params
+    );
     return { ...filtered, groupNameMap };
   }
 
@@ -289,6 +300,7 @@ export async function resolveManageableGroupHierarchy(
     sdk,
     Array.from(visited.values()),
     hierarchyItems,
+    hierarchyLookupFailed,
     adminUserId,
     params
   );
@@ -299,6 +311,7 @@ async function filterGroupsByAdminCapabilities(
   sdk: any,
   candidateGroups: ManageableGroupNode[],
   hierarchyItems: any[],
+  hierarchyLookupFailed: boolean,
   adminUserId?: string,
   params?: NormalizedUserManagementParameters
 ): Promise<{ manageableGroups: ManageableGroupNode[]; blockedGroupReasons: Map<string, string> }> {
@@ -308,12 +321,31 @@ async function filterGroupsByAdminCapabilities(
   }
 
   let allRoles: any[] = [];
+  let rolesLookupFailed = false;
   if (typeof sdk.all_roles === 'function') {
     try {
       allRoles = await sdk.ok(sdk.all_roles({ fields: 'id,name,permission_set,model_set' }));
     } catch {
       allRoles = [];
+      rolesLookupFailed = true;
     }
+  } else {
+    rolesLookupFailed = true;
+  }
+
+  const groupRolesInfo = rolesLookupFailed
+    ? { groupsByRoleId: new Map(), roleIdsByGroupId: new Map(), hasErrors: true }
+    : await fetchGroupRolesMap(sdk, allRoles || []);
+
+  // Fail closed: if hierarchy, roles, or role-group mappings could not be verified, block all candidates
+  if (hierarchyLookupFailed || rolesLookupFailed || groupRolesInfo.hasErrors) {
+    for (const group of candidateGroups) {
+      blockedGroupReasons.set(
+        group.id,
+        'group roles or hierarchy could not be verified due to a Looker API lookup failure'
+      );
+    }
+    return { manageableGroups: [], blockedGroupReasons };
   }
 
   const rolesById = new Map<string, any>();
@@ -323,7 +355,6 @@ async function filterGroupsByAdminCapabilities(
     }
   }
 
-  const groupRolesInfo = await fetchGroupRolesMap(sdk, allRoles || []);
   const roleIdsByGroupId = new Map<string, Set<string>>();
   for (const [gid, rids] of groupRolesInfo.roleIdsByGroupId.entries()) {
     roleIdsByGroupId.set(gid, new Set(rids));
